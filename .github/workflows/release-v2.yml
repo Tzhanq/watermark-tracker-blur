@@ -185,8 +185,8 @@ jobs:
           Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
           Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
           $env:PYTHONUTF8 = "1"
-          & "$env:PKG_DIR\python\python.exe" -I -c "import rapidocr, cv2, onnxruntime, numpy, PIL; print('imports ok')"
-          & "$env:PKG_DIR\python\python.exe" -I "$env:PKG_DIR\recognition\recognize.py" --help | Select-Object -First 3
+          & "$env:PKG_DIR\python\python.exe" -X utf8 -c "import rapidocr, cv2, onnxruntime, numpy, PIL; print('imports ok')"
+          & "$env:PKG_DIR\python\python.exe" -X utf8 "$env:PKG_DIR\recognition\recognize.py" --help | Select-Object -First 3
 
       # 用 Python zipfile 打包：文件名带 UTF-8 标志（flag 0x800），
       # 避免中文文件名在 WinRAR/资源管理器里乱码。
