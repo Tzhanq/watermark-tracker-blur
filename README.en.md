@@ -5,7 +5,7 @@
 <p align="center">📧 联系邮箱 / Contact: <a href="mailto:tzhanq@126.com">tzhanq@126.com</a></p>
 
 > [!WARNING]
-> **⚠ Note:** Currently provided as a Windows 64-bit portable package (unzip and run, no install); other platforms are untested. See the Release notes for real-machine verification status.
+> **⚠ Note:** Currently provided as a Windows 64-bit portable package v1.0.0 (unzip and run, no install); other platforms are untested. v1 has a known recognition-accuracy problem on real videos (it can lock onto the wrong place for seconds); v2 is being rebuilt around the recognition design below. Check v1 output frame by frame.
 
 > [!IMPORTANT]
 > **ⓘ Maintainer wanted:** The author maintains this irregularly; updates may be a long time apart. Contributions are welcome: fork and open a Pull Request, or email tzhanq@126.com to be added as a collaborator.
@@ -18,11 +18,29 @@ An installer may follow after the portable package is confirmed.
 
 ## Introduction
 
-For fixed-text watermarks (the text never changes, like a person's name) that move around the video or instantly jump to a different place: tracks the watermark character by character and exports a new video with the whole watermark region blurred. This first version does tracking-region blur only, not AI inpainting removal.
+For fixed-text watermarks (the text never changes, like a person's name) that move around the video or instantly jump to a different place: recognises the watermark position in every frame and exports a new video with the whole watermark region blurred. Region blur only, not AI inpainting removal.
 
-![Interface](docs/GUI草稿-v1.png)
+v2 puts **recognition accuracy above everything**: rather over-box than miss one. Package size and memory use are unrestricted — hundreds of MB or several GB are fine if the result is better.
 
-## Features
+![v2 interface draft (confirmed)](docs/UI草稿-v6.png)
+
+Above: the confirmed v2 interface draft — controls on the left, preview and scrub bar in the centre, anomaly frame list on the right.
+
+## v2 recognition design (in development)
+
+v1 used template matching plus local tracking and could lock onto the wrong place on real videos. v2 recognises every frame independently over the full frame, with several layers backing each other up:
+
+- **PP-OCRv6 medium** (server-tier text detection + recognition) as the primary model, with **PP-OCRv5_server** as a second opinion; candidates from either are kept.
+- **First-frame template matching** at whole-character and radical sub-block level. One recognised character, one radical, or even a few strokes is enough to infer the full string box and blur the whole region.
+- **Multi-enhancement**: original, inverted, contrast-stretched and edge versions are recognised separately and merged, so white text on grey — or on white with only a slight colour difference — is still found.
+- **Rather over-box than miss**: every candidate in a frame is blurred; an extra wrong box is acceptable, a missed correct box is not.
+- **Recognise first, export later**: scrub through frames to check boxes before exporting, or tick "export right after recognition" to do it in one go.
+- **Graded anomalies**: unrecognised frames are marked in red (severe) and listed for click-to-jump manual fixing; suspected false positives are orange and deletable. Export is blocked while red anomalies remain.
+- **First-frame OCR** fills in the watermark text automatically for checking, no typing needed.
+- **Preview transport**: previous/next second, previous/next frame, play/pause; padding, strength, feathering and corner radius preview live on the current frame.
+- **Output filename** defaults to the first five characters of the original name plus "-模糊" (blurred).
+
+## v1 features (current download)
 
 ### Tracking
 
@@ -67,7 +85,7 @@ watermark-tracker-blur process --input video.mp4 --text 狂炫 --box x,y,w,h
 
 - This is tracking-region blur, not AI inpainting removal: the result is a blurred region that follows the watermark.
 - Very low watermark opacity makes tracking unreliable: in synthetic tests alpha ≈ 0.2 tracked reliably, ≈ 0.12 started to mistrack, ≈ 0.08 mostly failed (the real limit depends on the background). A frame where the whole string blends completely into the background cannot be located and lands in the uncertain list.
-- Partial matching for half-occluded characters is not supported yet.
+- v1 does not support partial matching for half-occluded characters; v2 handles occlusion at radical level.
 - The watermark must be fixed horizontal text; scaling is handled by multi-scale re-search, large rotation is not supported.
 
 ## License
