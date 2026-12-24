@@ -25,7 +25,7 @@ For fixed-text watermarks (the text never changes, like a person's name) that mo
 
 v2 puts **recognition accuracy above everything**: rather over-box than miss one. Package size and memory use are unrestricted — hundreds of MB or several GB are fine if the result is better.
 
-![v2 interface draft (confirmed)](docs/UI草稿-v6.png)
+![v2 interface draft (confirmed)](docs/UI草稿-v21.png)
 
 Above: the confirmed v2 interface draft — controls on the left, preview and scrub bar in the centre, anomaly frame list on the right.
 
