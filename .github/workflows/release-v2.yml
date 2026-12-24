@@ -184,6 +184,7 @@ jobs:
         run: |
           Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
           Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+          $env:PYTHONUTF8 = "1"
           & "$env:PKG_DIR\python\python.exe" -I -c "import rapidocr, cv2, onnxruntime, numpy, PIL; print('imports ok')"
           & "$env:PKG_DIR\python\python.exe" -I "$env:PKG_DIR\recognition\recognize.py" --help | Select-Object -First 3
 
