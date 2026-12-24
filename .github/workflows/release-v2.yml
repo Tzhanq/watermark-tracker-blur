@@ -1,0 +1,224 @@
+# v2 便携包构建与发布：在 windows-latest 上组装完整便携包，
+# 作为单个 zip 附件上传到 Release v2.0.0（替换旧分卷附件，单文件完整下载）。
+# 手动触发：Actions 页面点 Run workflow。
+name: release-v2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  PKG_DIR: 视频水印跟踪区域模糊-v2便携包
+  # GitHub Release 附件名会剥离中文，zip 文件名用英文，包内文件夹仍是中文
+  ZIP_NAME: watermark-tracker-blur-v2.0.0-portable.zip
+  RELEASE_TAG: v2.0.0
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python 3.12 (for pip install into embed runtime)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 仓库 .cargo/config.toml 为交叉编译指定了 lld-link-23，runner 上没有，
+      # 用环境变量覆盖回 MSVC 默认 link.exe（env 优先级高于 config 文件）。
+      # crt-static 让 exe 不依赖 VC 运行库。
+      - name: Build release exe
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: link.exe
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release
+
+      - name: Assemble package directory and copy exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:PKG_DIR\python", "$env:PKG_DIR\recognition\models" | Out-Null
+          Copy-Item "target\release\watermark-tracker-blur.exe" "$env:PKG_DIR\视频水印跟踪区域模糊.exe"
+
+      - name: Download Python 3.12.10 embeddable and configure ._pth
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip" -OutFile python-embed.zip
+          Expand-Archive python-embed.zip -DestinationPath "$env:PKG_DIR\python" -Force
+          # embed 版默认 ._pth 不含 site-packages，必须改成下面三行才能 import 依赖包
+          @"
+          python312.zip
+          .
+          Lib\site-packages
+
+          import site
+          "@ | Set-Content -Path "$env:PKG_DIR\python\python312._pth" -Encoding ascii
+          New-Item -ItemType Directory -Force -Path "$env:PKG_DIR\python\Lib\site-packages" | Out-Null
+
+      - name: Install Python dependencies into embed runtime
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --target "$env:PKG_DIR\python\Lib\site-packages" `
+            rapidocr==3.10.1 `
+            onnxruntime==1.32.0 `
+            opencv-python-headless==5.1.0.95 `
+            numpy==2.5.5 `
+            pillow==13.0.0
+
+      # onnxruntime.dll 依赖 MSVCP140.dll / MSVCP140_1.dll，Python embed 里没有，
+      # 不补的话没装 VC 运行库的机器上识别起不来。优先从 runner 系统目录复制，
+      # 没有再从 NuGet NtvLibs.MSVCP 包里取。
+      - name: Bundle MSVCP140 runtime DLLs
+        shell: pwsh
+        run: |
+          foreach ($dll in @("msvcp140.dll", "msvcp140_1.dll")) {
+            $sys = Join-Path $env:SystemRoot "System32\$dll"
+            if (Test-Path $sys) {
+              Copy-Item $sys "$env:PKG_DIR\python\$dll"
+              Write-Host "copied $dll from System32"
+            } else {
+              Write-Host "$dll not in System32, falling back to NuGet"
+              Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/NtvLibs.MSVCP/14.52.37029" -OutFile msvcp.nupkg
+              Expand-Archive msvcp.nupkg -DestinationPath msvcp-pkg -Force
+              $found = Get-ChildItem msvcp-pkg -Recurse -Filter $dll | Select-Object -First 1
+              if (-not $found) { throw "$dll not found in NuGet package" }
+              Copy-Item $found.FullName "$env:PKG_DIR\python\$dll"
+            }
+          }
+
+      # 模型来源与 SHA256 见 v2-recognition/models/README.md（ModelScope RapidAI/RapidOCR v3.10.0）
+      - name: Download OCR models and verify SHA256
+        shell: pwsh
+        run: |
+          $base = "https://modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0"
+          $models = @(
+            @{ Path = "onnx/PP-OCRv6/det/PP-OCRv6_det_medium.onnx";  Name = "PP-OCRv6_det_medium.onnx";     Sha = "92078b7355007ccfffcd4c8cd441a3afd4538904d06881b29a155e1e679907c2" },
+            @{ Path = "onnx/PP-OCRv6/rec/PP-OCRv6_rec_medium.onnx";  Name = "PP-OCRv6_rec_medium.onnx";     Sha = "eef444829dbbe18d7fea59a3f6eb75647518d2b3a9568d27c92e42940204894b" },
+            @{ Path = "onnx/PP-OCRv5/det/ch_PP-OCRv5_det_server.onnx"; Name = "ch_PP-OCRv5_det_server.onnx"; Sha = "0f8846b1d4bba223a2a2f9d9b44022fbc22cc019051a602b41a7fda9667e4cad" },
+            @{ Path = "onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_server.onnx"; Name = "ch_PP-OCRv5_rec_server.onnx"; Sha = "e09385400eaaaef34ceff54aeb7c4f0f1fe014c27fa8b9905d4709b65746562a" }
+          )
+          foreach ($m in $models) {
+            $dest = "$env:PKG_DIR\recognition\models\$($m.Name)"
+            Invoke-WebRequest -Uri "$base/$($m.Path)" -OutFile $dest
+            $hash = (Get-FileHash $dest -Algorithm SHA256).Hash.ToLower()
+            if ($hash -ne $m.Sha) { throw "SHA256 mismatch for $($m.Name): $hash" }
+            Write-Host "$($m.Name) OK ($((Get-Item $dest).Length) bytes)"
+          }
+
+      # FFmpeg 9.1 essentials（gyan.dev，含 libx264，GPLv3）。
+      # 版本号直链失效时退回 release-essentials 最新版。
+      - name: Download FFmpeg essentials
+        shell: pwsh
+        run: |
+          try {
+            Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip" -OutFile ffmpeg.zip
+          } catch {
+            Write-Host "ffmpeg 9.1 direct link failed, falling back to release-essentials"
+            Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile ffmpeg.zip
+          }
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract -Force
+          foreach ($exe in @("ffmpeg.exe", "ffprobe.exe")) {
+            $found = Get-ChildItem ffmpeg-extract -Recurse -Filter $exe | Select-Object -First 1
+            if (-not $found) { throw "$exe not found in FFmpeg archive" }
+            Copy-Item $found.FullName "$env:PKG_DIR\$exe"
+          }
+          & "$env:PKG_DIR\ffmpeg.exe" -version | Select-Object -First 1
+
+      - name: Copy recognition script, usage notes and licenses
+        shell: pwsh
+        run: |
+          Copy-Item "v2-recognition\recognize.py" "$env:PKG_DIR\recognition\recognize.py"
+          Copy-Item "LICENSE" "$env:PKG_DIR\LICENSE-MIT.txt"
+          Copy-Item "tools\GPLv3.txt" "$env:PKG_DIR\FFmpeg许可-GPLv3.txt"
+          @"
+          视频水印跟踪区域模糊 v2（便携包，解压即用，不安装、不写注册表）
+
+          本软件按个人实际需求定制开发，追求极致的识别准确率，不计体积、不做精简。
+          软件体积较大，是因为内置了多个大模型和完整的运行环境（Python、识别模型、
+          FFmpeg 都在包里）；换来的是解压打开就能直接用，不用另外下载、安装或
+          配置任何依赖环境。请把整个文件夹放在一起，不要把里面的文件拆开移动。
+
+          使用步骤：
+          1. 双击「视频水印跟踪区域模糊.exe」打开软件。
+          2. 点「选择视频」导入视频，在首帧画面上拖框，框住完整水印文字。
+          3. 点「首帧识别」，软件会把框内文字识别出来填进输入框，请核对一遍，
+             不对就手动改。
+          4. 调模糊边距、模糊强度、羽化、圆角，预览画面实时变化。
+          5. 点「开始识别」。软件逐帧全图识别水印位置，先识别、不直接导出。
+             识别比较慢（每帧都要过两个大模型），长视频请耐心等，不要中途关软件。
+          6. 识别完拖动底部进度条逐帧预览框；右边异常帧列表点一下跳转到那一帧：
+             - 红色「未识别」是严重的，必须处理完才能导出；
+             - 橙色「疑似误报」是多框的，可以删掉。
+          7. 确认没问题后点「导出视频」。输出文件名默认是原视频名头五个字
+             加「-模糊」，默认 MP4 + H.264，原分辨率、原帧率，码率尽量贴近
+             原视频并保持动态码率；输出格式也可换 MKV / MOV。
+             勾选「识别后直接导出」则识别完直接导出，跳过预览。
+
+          删框方式（误报框和手动框都一样）：
+          - 鼠标左键点中框选中，按 Delete 键删除；
+          - 鼠标右键点一下框，松开就删除；
+          - 选中框后点右边「删除选中框」按钮；
+          - 勾选「删除所有误报」一次删掉全部橙色误报框，取消勾选恢复。
+          删错了按 Ctrl+Z 撤销，Ctrl+Shift+Z 还原。
+          空白处拖框可以手动补框；选中框可以拖动移位置。
+          Ctrl+鼠标滚轮放大缩小预览画面，双击恢复。
+
+          说明：
+          - 这是跟踪区域模糊，不是 AI 修复去除；模糊区域就是框住的整串文字。
+          - 识别宁可多框、不可漏框：一帧里可能出现多个框，正确框在里面即可，
+            多余的橙色误报框删掉就行。
+          - 作者维护不定时，可能很久才会维护一次。
+          - 联系邮箱：tzhanq@126.com
+          - 项目主页：https://github.com/Tzhanq/watermark-tracker-blur
+          "@ | Set-Content -Path "$env:PKG_DIR\使用说明.txt" -Encoding utf8
+
+      # 用包内 embed Python 实测 import，验证依赖与 ._pth 配置真的可用
+      - name: Smoke test bundled Python imports
+        shell: pwsh
+        run: |
+          & "$env:PKG_DIR\python\python.exe" -c "import rapidocr, cv2, onnxruntime, numpy, PIL; print('imports ok')"
+          & "$env:PKG_DIR\python\python.exe" "$env:PKG_DIR\recognition\recognize.py" --help | Select-Object -First 3
+
+      # 用 Python zipfile 打包：文件名带 UTF-8 标志（flag 0x800），
+      # 避免中文文件名在 WinRAR/资源管理器里乱码。
+      - name: Zip package with UTF-8 filenames
+        shell: pwsh
+        run: |
+          @"
+          import os, zipfile
+          pkg = os.environ["PKG_DIR"]
+          out = os.environ["ZIP_NAME"]
+          count = 0
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+              for root, dirs, files in os.walk(pkg):
+                  for f in files:
+                      p = os.path.join(root, f)
+                      z.write(p, p)
+                      count += 1
+          z = zipfile.ZipFile(out)
+          print(z.infolist()[0].filename, hex(z.infolist()[0].flag_bits))
+          print(f"{count} files, {os.path.getsize(out)} bytes")
+          "@ | Set-Content -Path make_zip.py -Encoding utf8
+          python make_zip.py
+
+      - name: Upload single zip to Release and remove old split assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload $env:RELEASE_TAG $env:ZIP_NAME --clobber
+          # 删除旧分卷附件（不存在就跳过），只保留单个完整 zip
+          $assets = gh release view $env:RELEASE_TAG --json assets --jq ".assets[].name"
+          foreach ($name in $assets) {
+            if ($name -like "watermark-v2-part-*" -or $name -like "watermark-v2.z0*" -or $name -eq "watermark-v2.zip") {
+              Write-Host "deleting old split asset $name"
+              gh release delete-asset $env:RELEASE_TAG $name --yes
+            }
+          }
+          gh release view $env:RELEASE_TAG --json assets --jq ".assets[] | .name + \" \" + (.size|tostring)"
