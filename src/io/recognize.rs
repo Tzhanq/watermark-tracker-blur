@@ -128,7 +128,7 @@ fn box_arg(b: Rect) -> String {
 pub fn first_frame_ocr(input: &Path, first_box: Rect) -> Result<(String, f32), String> {
     let paths = find_recognizer()?;
     let mut cmd = Command::new(&paths.python);
-    cmd.env_remove("PYTHONHOME").env_remove("PYTHONPATH").env("PYTHONUTF8", "1").args(["-X", "utf8"]);
+    cmd.env_remove("PYTHONHOME").env_remove("PYTHONPATH");
     cmd.arg(&paths.script)
         .arg("--input").arg(input)
         .arg("--box").arg(box_arg(first_box))
@@ -168,7 +168,7 @@ pub fn recognize_video(
             .unwrap_or(0)
     ));
     let mut cmd = Command::new(&paths.python);
-    cmd.env_remove("PYTHONHOME").env_remove("PYTHONPATH").env("PYTHONUTF8", "1").args(["-X", "utf8"]);
+    cmd.env_remove("PYTHONHOME").env_remove("PYTHONPATH");
     cmd.arg(&paths.script)
         .arg("--input").arg(input)
         .arg("--text").arg(text)

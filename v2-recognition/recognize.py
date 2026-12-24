@@ -19,6 +19,12 @@ import sys
 import time
 from dataclasses import dataclass, field, asdict
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except Exception:
+        pass
+
 import cv2
 import numpy as np
 
