@@ -2,15 +2,15 @@
 
 <p align="center"><a href="README.md">中文</a> &nbsp;|&nbsp; <b>English</b></p>
 
-> [!IMPORTANT]
-> **📌 Built for personal needs: this software is custom-built for one person's real use, chasing extreme recognition accuracy with no regard for size and no slimming down. It is large because it bundles several large models and a complete runtime — in exchange, you just unzip it and run it, with nothing else to download, install or configure.**
-
 <p align="center">📧 联系邮箱 / Contact: <a href="mailto:tzhanq@126.com">tzhanq@126.com</a></p>
+
+> [!CAUTION]
+> **📌 Built for personal needs: this software is custom-built for one person's real use, chasing extreme recognition accuracy with no regard for size and no slimming down. It is large because it bundles several large models and a complete runtime — in exchange, you just unzip it and run it, with nothing else to download, install or configure.**
 
 > [!WARNING]
 > **⚠ Note:** Currently provided as a Windows 64-bit portable package v1.0.0 (unzip and run, no install); other platforms are untested. v1 has a known recognition-accuracy problem on real videos (it can lock onto the wrong place for seconds); v2 is being rebuilt around the recognition design below. Check v1 output frame by frame.
 
-> [!IMPORTANT]
+> [!WARNING]
 > **ⓘ Maintainer wanted:** The author maintains this irregularly; updates may be a long time apart. Contributions are welcome: fork and open a Pull Request, or email tzhanq@126.com to be added as a collaborator.
 
 ## Download
