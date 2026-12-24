@@ -146,7 +146,7 @@ pub struct App {
     feather: f32,
     corner: f32,
     format_idx: usize,
-    technique_idx: usize, // 0混合 1纯模板 2纯OCR
+    technique_idx: usize, // 0纯模板(默认) 1混合 2纯OCR
     passes_idx: usize,    // 0=1遍 1=3遍 2=5遍
     codec_idx: usize,     // 0 H.264 1 H.265
     bitrate_idx: usize,   // 0跟随源 1固定质量
@@ -256,7 +256,7 @@ impl Default for App {
             last_window_rect: None,
             screenshot_path: std::env::var("WATERMARK_UI_SCREENSHOT").ok(),
         };
-        warmup_ocr();
+        // 不在启动时预热：纯模板模式全程零OCR；混合/纯OCR加载视频时才预热。
         if std::env::var("WATERMARK_UI_THEME").as_deref() == Ok("light") {
             app.dark = false;
         }
@@ -458,6 +458,9 @@ impl App {
         self.text = String::new();
         self.first_frame_hint = String::new();
         self.input_path = Some(path.clone());
+        if self.technique_idx != 0 {
+            warmup_ocr();
+        }
         self.demo = false;
         self.demo_summary = None;
         self.phase = Phase::Idle;
@@ -521,6 +524,12 @@ impl App {
     }
 
     fn start_first_frame_ocr(&mut self) {
+        if self.technique_idx == 0 {
+            // 纯模板零OCR：首帧不读字，文字手动填写
+            self.first_frame_hint = "纯模板模式：请手动填写水印文字".to_string();
+            self.status = "纯模板跟踪不使用OCR，请手动填写水印文字后开始识别。".to_string();
+            return;
+        }
         let (Some(path), Some(anchor)) = (self.input_path.clone(), self.anchor_box_px()) else {
             self.first_frame_hint = "先在画面上拖框框住完整水印，再点首帧识别".to_string();
             self.status = "请先拖框框住完整水印文字。".to_string();
@@ -617,8 +626,8 @@ impl App {
         let cancel = self.cancel.clone();
         let text = self.text.trim().to_string();
         let total_hint = self.total_frames;
-        let technique = ["hybrid", "template", "ocr"][self.technique_idx.min(2)].to_string();
-        let ocr_passes = if self.technique_idx == 1 { 0 } else { [1u32, 3, 5][self.passes_idx.min(2)] };
+        let technique = ["template", "hybrid", "ocr"][self.technique_idx.min(2)].to_string();
+        let ocr_passes = if self.technique_idx == 0 { 0 } else { [1u32, 3, 5][self.passes_idx.min(2)] };
         std::thread::spawn(move || {
             let sp = shared.clone();
             let progress = move |done: usize, total: usize| {
@@ -1332,7 +1341,7 @@ impl App {
         let Some(open) = self.open_dropdown else { return };
         // (框x, 框y, 框宽, 选项, 当前下标)
         let specs: [(f32, f32, f32, &[&str], usize); 5] = [
-            (36.0, 318.0, 196.0, &["混合（模板+OCR纠偏）", "纯模板跟踪", "纯OCR文字识别"], self.technique_idx),
+            (36.0, 318.0, 196.0, &["纯模板跟踪", "混合（模板+OCR纠偏）", "纯OCR文字识别"], self.technique_idx),
             (244.0, 318.0, 92.0, &["1 遍", "3 遍", "5 遍"], self.passes_idx),
             (36.0, 558.0, 92.0, &["MP4", "MKV", "MOV"], self.format_idx),
             (140.0, 558.0, 92.0, &["H.264", "H.265"], self.codec_idx),
@@ -1359,7 +1368,12 @@ impl App {
             );
             if ui.interact(orect, egui::Id::new(("dropdown_opt", open, i)), egui::Sense::click()).clicked() {
                 match open {
-                    0 => self.technique_idx = i,
+                    0 => {
+                        self.technique_idx = i;
+                        if i != 0 {
+                            warmup_ocr();
+                        }
+                    }
                     1 => self.passes_idx = i,
                     2 => {
                         self.format_idx = i;
@@ -1411,12 +1425,12 @@ impl App {
 
         text(&painter, l, 36.0, 298.0, "识别技术", 14.0, pal.text);
         text(&painter, l, 244.0, 298.0, "OCR 遍数", 14.0, pal.text);
-        let techniques = ["混合（模板+OCR纠偏）", "纯模板跟踪", "纯OCR文字识别"];
+        let techniques = ["纯模板跟踪", "混合（模板+OCR纠偏）", "纯OCR文字识别"];
         if self.dropdown(ui, l, pal, 0, l.r(36.0, 318.0, 232.0, 352.0), techniques[self.technique_idx.min(2)]) {
             self.open_dropdown = if self.open_dropdown == Some(0) { None } else { Some(0) };
         }
         let passes = ["1 遍", "3 遍", "5 遍"];
-        let pure_template = self.technique_idx == 1;
+        let pure_template = self.technique_idx == 0;
         let passes_value = if pure_template { "0 遍（关闭）" } else { passes[self.passes_idx.min(2)] };
         if self.dropdown_enabled(ui, l, pal, 1, l.r(244.0, 318.0, 336.0, 352.0), passes_value, !pure_template) {
             self.open_dropdown = if self.open_dropdown == Some(1) { None } else { Some(1) };

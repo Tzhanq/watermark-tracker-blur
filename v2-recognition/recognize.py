@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v2 水印识别：默认混合分层（快路径ROI模板+慢路径逐级+OCR抽查纠偏），宁可多框不可漏。
+"""v2 水印识别：默认纯模板，混合第二、纯OCR第三（快路径ROI模板+慢路径逐级+OCR抽查纠偏）（快路径ROI模板+慢路径逐级+OCR抽查纠偏），宁可多框不可漏。
 
 层（候选全部保留、合并去重，不同位置都留）：
   1. PP-OCRv6 medium 检测+识别（多增强版本各跑一遍）
@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from dataclasses import dataclass, field, asdict
 
@@ -99,7 +100,7 @@ def enhance_variants(frame_bgr):
     out["inverted"] = 255 - frame_bgr
     lab = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2LAB)
     l, a, b = cv2.split(lab)
-    l = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(l)
+    l = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(max(1, min(8, frame_bgr.shape[1] // 8)), max(1, min(8, frame_bgr.shape[0] // 8)))).apply(l)
     out["clahe"] = cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2BGR)
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
     lo, hi = np.percentile(gray, [1, 99])
@@ -182,19 +183,64 @@ def load_rec_engine(models_dir):
     })
 
 
+def _as_bgr(frame):
+    """任意输入帧统一成 uint8 三通道 BGR；空图返回 None。"""
+    if frame is None:
+        return None
+    img = np.asarray(frame)
+    if img.size == 0 or img.ndim < 2:
+        return None
+    if img.dtype != np.uint8:
+        img = np.clip(img, 0, 255).astype(np.uint8)
+    if img.ndim == 2:
+        return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    if img.shape[2] == 1:
+        return cv2.cvtColor(img[:, :, 0], cv2.COLOR_GRAY2BGR)
+    if img.shape[2] == 4:
+        return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+    return np.ascontiguousarray(img[:, :, :3])
+
+
 def ocr_crop_text(eng, frame_bgr, box):
-    """框内小图读字：一遍原图，低分才 CLAHE 第二遍。"""
-    x, y, w, h = [int(v) for v in box]
-    pad = max(4, h // 4)
-    crop = frame_bgr[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad]
-    if crop.size == 0:
+    """框内小图读字：一遍原图，低分才 CLAHE 第二遍。
+    坐标钳制到画面内、负宽高纠正、贴边补边、小框放大到识别高度，
+    任一增强失败不拖垮整次识别（整类 Bad argument 防护）。"""
+    frame = _as_bgr(frame_bgr)
+    if frame is None:
         return "", 0.0
-    scale = max(1, min(2, 96 // max(1, h)))
-    big = cv2.resize(crop, None, fx=scale, fy=scale,
-                     interpolation=cv2.INTER_CUBIC) if scale > 1 else crop
+    fh, fw = frame.shape[:2]
+    x, y, w, h = [float(v) for v in box]
+    if w < 0:
+        x, w = x + w, -w
+    if h < 0:
+        y, h = y + h, -h
+    pad = max(4.0, h / 4)
+    x0 = int(max(0, np.floor(x - pad))); y0 = int(max(0, np.floor(y - pad)))
+    x1 = int(min(fw, np.ceil(x + w + pad))); y1 = int(min(fh, np.ceil(y + h + pad)))
+    if x1 <= x0 or y1 <= y0:
+        return "", 0.0
+    crop = frame[y0:y1, x0:x1]
+    # 放大到高约64px（小字可读），宽上限1024防爆
+    scale = 64.0 / max(1, crop.shape[0])
+    scale = float(min(max(scale, 1.0), 4.0, 1024.0 / max(1, crop.shape[1])))
+    if scale > 1.01:
+        crop = cv2.resize(crop, (max(1, round(crop.shape[1] * scale)),
+                                 max(1, round(crop.shape[0] * scale))),
+                          interpolation=cv2.INTER_CUBIC)
+    # 补白边：识别模型对贴边文字不友好
+    crop = cv2.copyMakeBorder(crop, 8, 8, 8, 8, cv2.BORDER_REPLICATE)
+    crop = np.ascontiguousarray(crop)
+    variants = [crop]
+    try:
+        variants.append(enhance_variants(crop)["clahe"])
+    except Exception:
+        pass
     best = ("", 0.0)
-    for img in (big, enhance_variants(big)["clahe"]):
-        r = eng(img, use_det=False, use_cls=False, use_rec=True)
+    for img in variants:
+        try:
+            r = eng(np.ascontiguousarray(img), use_det=False, use_cls=False, use_rec=True)
+        except Exception:
+            continue
         if r is not None and r.txts:
             for txt, conf in zip(r.txts, r.scores):
                 txt = "".join(txt.split())
@@ -231,6 +277,10 @@ def serve(models_dir):
     except Exception:
         pass
     print("READY", flush=True)
+    try:
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -250,8 +300,8 @@ def serve(models_dir):
 class Recognizer:
     def __init__(self, target_text, first_box, first_frame_bgr,
                  models=None, use_v5=True, ocr_variants=("original", "clahe", "inverted"),
-                 det_limit=640, template_scales=(0.85, 1.0, 1.18), log=print,
-                 technique="hybrid", ocr_passes=3, spot_check_every=30):
+                 det_limit=512, template_scales=(0.85, 1.0, 1.18), log=print,
+                 technique="template", ocr_passes=0, spot_check_every=30):
         assert technique in ("hybrid", "template", "ocr"), technique
         assert ocr_passes in (0, 1, 3, 5), ocr_passes
         self.technique = technique
@@ -275,9 +325,28 @@ class Recognizer:
         self.template_scales = template_scales
         self.log = log
         self.engines = {}
+        self._cache = {}
+        self._reliable_box = None
+        self._spot_thread = None
+        self._force_slow = False
         self.templates = self._build_templates(first_frame_bgr)
         if technique != "template":
-            self._load_engine("ocr-v6")
+            # 预加载+热身在初始化完成，不计入任何一帧（抽查首帧不再几十秒）
+            eng = self._load_engine("ocr-v6")
+            try:
+                self.engines["rec-only"] = load_rec_engine(
+                    os.path.dirname(self._models["v6_rec"]))
+                ocr_crop_text(self.engines["rec-only"],
+                              np.full((64, 256, 3), 255, np.uint8), (10, 10, 200, 40))
+            except Exception:
+                pass
+            if ocr_passes >= 5:
+                eng5 = self._load_engine("ocr-v5")
+                if eng5 is not None:
+                    try:
+                        eng5(np.full((360, 640, 3), 255, np.uint8))
+                    except Exception:
+                        pass
 
     def _load_engine(self, name):
         if name in self.engines:
@@ -349,16 +418,27 @@ class Recognizer:
         return templates
 
     # ---------- OCR 层 ----------
-    def _ocr_candidates(self, variants, passes=None):
+    def _ocr_candidates(self, frame_or_variants, passes=None, region=None):
         cands = []
-        # OCR 输入限尺寸：长边压到 960，坐标按比例还原，检测模型内部再限 640
-        sample = variants["original"]
-        ds = min(1.0, 960.0 / max(sample.shape[:2]))
+        # 只生成实际要跑的增强版（旧版每帧算全部5版全图，是慢的根源之一）
+        # 先限尺寸到长边720再增强，坐标按比例还原
+        base = frame_or_variants["original"] if isinstance(frame_or_variants, dict) else frame_or_variants
+        ox = oy = 0
+        if region is not None:
+            H, W = base.shape[:2]
+            x1 = max(0, int(region[0])); y1 = max(0, int(region[1]))
+            x2 = min(W, int(region[0] + region[2])); y2 = min(H, int(region[1] + region[3]))
+            if x2 > x1 and y2 > y1:
+                base = base[y1:y2, x1:x2]; ox, oy = x1, y1
+        ds = min(1.0, 720.0 / max(base.shape[:2]))
         if ds < 1.0:
-            variants = {k: cv2.resize(v, None, fx=ds, fy=ds,
-                                      interpolation=cv2.INTER_AREA)
-                        for k, v in variants.items()}
+            base = cv2.resize(base, None, fx=ds, fy=ds, interpolation=cv2.INTER_AREA)
         inv = 1.0 / ds
+        variant_cache = {"original": base}
+        def get_variant(name):
+            if name not in variant_cache:
+                variant_cache[name] = enhance_variants(base)[name]
+            return variant_cache[name]
         t_start = time.time()
         for pi, (eng_name, var) in enumerate(self._ocr_plan(passes)):
             # 每帧0.3秒封顶：后续遍数只在预算内跑，第一遍结果已保留
@@ -368,7 +448,7 @@ class Recognizer:
             if eng is None:
                 continue
             if True:
-                img = variants[var]
+                img = get_variant(var)
                 try:
                     r = eng(img)
                 except Exception as e:  # 单层失败不拖垮整帧
@@ -378,7 +458,7 @@ class Recognizer:
                     continue
                 for box, txt, conf in zip(r.boxes, r.txts, r.scores):
                     xs = [p[0] for p in box]; ys = [p[1] for p in box]
-                    bx, by = min(xs) * inv, min(ys) * inv
+                    bx, by = ox + min(xs) * inv, oy + min(ys) * inv
                     bw, bh = (max(xs) - min(xs)) * inv, (max(ys) - min(ys)) * inv
                     if bw < 4 or bh < 4:
                         continue
@@ -411,21 +491,32 @@ class Recognizer:
         return cands
 
     # ---------- 模板层 ----------
-    def _template_candidates(self, frame_bgr, names=None, kinds=None, scales=None, region=None):
-        # 全图搜索降采样：宽>900 压到一半，匹配面积变 1/4，坐标还原
-        ox = oy = 0
-        if region is not None:
-            H, W = frame_bgr.shape[:2]
-            rx1 = max(0, int(region[0])); ry1 = max(0, int(region[1]))
-            rx2 = min(W, int(region[0] + region[2])); ry2 = min(H, int(region[1] + region[3]))
-            frame_bgr = frame_bgr[ry1:ry2, rx1:rx2]
-            ox, oy = rx1, ry1
+    def _prep_small(self, frame_bgr):
+        """每帧只降采样+灰度/高通一次，后续各层复用缓存。"""
+        key = id(frame_bgr)
+        hit = self._cache.get("prep")
+        if hit and hit[0] == key:
+            return hit[1], hit[2], hit[3]
         ds = 0.5 if frame_bgr.shape[1] > 900 else 1.0
         small = cv2.resize(frame_bgr, None, fx=ds, fy=ds,
                            interpolation=cv2.INTER_AREA) if ds < 1.0 else frame_bgr
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         blur = cv2.GaussianBlur(gray, (0, 0), 3)
         hp = cv2.addWeighted(gray, 2.0, blur, -1.0, 128)
+        self._cache["prep"] = (key, ds, gray, hp)
+        return ds, gray, hp
+
+    def _template_candidates(self, frame_bgr, names=None, kinds=None, scales=None, region=None, max_peaks=3):
+        ds, gray, hp = self._prep_small(frame_bgr)
+        ox = oy = 0
+        if region is not None:
+            H, W = gray.shape[:2]
+            rx1 = max(0, int(region[0] * ds)); ry1 = max(0, int(region[1] * ds))
+            rx2 = min(W, int((region[0] + region[2]) * ds)); ry2 = min(H, int((region[1] + region[3]) * ds))
+            if rx2 <= rx1 or ry2 <= ry1:
+                return []
+            gray = gray[ry1:ry2, rx1:rx2]; hp = hp[ry1:ry2, rx1:rx2]
+            ox, oy = rx1 / ds, ry1 / ds
         imgs = {"gray": gray, "highpass": hp}
         cands = []
         for t in self.templates:
@@ -450,7 +541,7 @@ class Recognizer:
                 res = cv2.matchTemplate(img, tpl, cv2.TM_CCOEFF_NORMED)
                 # 取峰值（NMS 半径=模板宽一半），每模板每尺度最多 3 个
                 work = res.copy()
-                for _ in range(3):
+                for _ in range(max_peaks):
                     _, peak, _, loc = cv2.minMaxLoc(work)
                     if peak < t["thresh"]:
                         break
@@ -459,11 +550,13 @@ class Recognizer:
                     full_y = oy + py - t["off_y"] * scale
                     score = float(peak)
                     if t["name"].startswith("sub"):
-                        score *= 0.92  # 子块证据弱于整字
+                        score *= 0.80  # 子块证据弱：防子块误锁污染上一帧位置
+                    elif t["name"] == "char":
+                        score *= 0.95
                     cands.append(Candidate(
                         full_x, full_y, self.fw * scale, self.fh * scale,
                         round(score, 4), f"template-{t['name']}/{t['kind']}",
-                        "normal" if score >= 0.75 else "suspected",
+                        "normal" if score >= 0.72 else "suspected",
                         self.target[t["char_idx"]] if t["char_idx"] >= 0 else self.target,
                         f"corr={peak:.3f} scale={scale}"))
                     r = max(4, tw // 2)
@@ -521,16 +614,25 @@ class Recognizer:
         base = self.prev_box or (self.fx, self.fy, self.fw, self.fh)
         bx, by, bw, bh = base
         vx, vy = self.velocity
-        mx = max(70.0, bw * 0.7 + abs(vx) * 2)
-        my = max(50.0, bh * 1.2 + abs(vy) * 2)
+        mx = max(48.0, bw * 0.55 + abs(vx) * 1.5)
+        my = max(36.0, bh * 1.0 + abs(vy) * 1.5)
         H, W = frame_bgr.shape[:2]
         x1 = max(0, int(bx + vx - mx)); y1 = max(0, int(by + vy - my))
         x2 = min(W, int(bx + vx + bw + mx)); y2 = min(H, int(by + vy + bh + my))
+        if x2 <= x1 or y2 <= y1:
+            return None
         roi_bgr = frame_bgr[y1:y2, x1:x2]
-        gray, hp = self._gray_hp(roi_bgr)
+        gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+        hp = None
         best = None
         peaks = {}
-        for kind, img in (("highpass", hp), ("gray", gray)):
+        for kind in ("gray", "highpass"):
+            if kind == "highpass":
+                if peaks.get("gray", 0) >= 0.80:
+                    break  # 灰度已够，不算高通
+                blur = cv2.GaussianBlur(gray, (0, 0), 3)
+                hp = cv2.addWeighted(gray, 2.0, blur, -1.0, 128)
+            img = gray if kind == "gray" else hp
             tpl = next((t["img"] for t in self.templates
                         if t["name"] == "whole" and t["kind"] == kind), None)
             if tpl is None or tpl.std() < 3:
@@ -547,9 +649,9 @@ class Recognizer:
             return None
         peak, px, py, kind = best
         # 高通单独高分可能是背景纹理误锁（跳变后旧位置），须灰度互证
-        if peaks.get("gray", 0) < 0.45 and peak < 0.88:
+        if peaks.get("gray", 0) < 0.35 and peak < 0.88:
             return None
-        if peak < 0.45:
+        if peak < 0.35:
             return None
         return Candidate(float(px), float(py), self.fw, self.fh, round(peak, 4),
                          f"template-fast/{kind}",
@@ -557,51 +659,50 @@ class Recognizer:
                          self.target, f"roi corr={peak:.3f}")
 
     def _slow_path(self, frame_bgr, with_ocr=True):
-        """全图整串→逐字→偏旁→OCR逐级，任一级高分即停（候选全保留合并）。"""
-        roi_cands = []
-        roi_near = None
+        """逐级：ROI→全图整串/逐字灰度→高通→偏旁半块→象限→多尺度→OCR。
+        任一级有可信候选即停，不再每帧跑完全部层（旧版慢的根源）。"""
+        # 1) 上一帧附近 ROI（跳变/遮挡时整串弱，逐字/偏旁在小区域便宜）
         if self.prev_box:
             px, py, pw, ph = self.prev_box
             vx, vy = self.velocity
-            region = (px + vx - pw * 0.8, py + vy - ph * 1.5,
-                      pw * 2.6, ph * 4.0)
-            roi_cands = self._template_candidates(
-                frame_bgr, names=("whole", "char", "sub-"),
-                kinds=("gray",), scales=(1.0,), region=region)
-            for c in roi_cands:
-                if (c.score >= 0.88 and abs(c.x - (px + vx)) < 0.35 * pw
-                        and abs(c.y - (py + vy)) < 0.6 * ph):
-                    roi_near = c
-                    break
-        cands = self._template_candidates(frame_bgr, names=("whole", "char"),
-                                          kinds=("gray",), scales=(1.0,))
-        kept = self.merge(cands + roi_cands)
-        if kept and kept[0].score >= 0.85 and kept[0].source.startswith(
-                ("template-whole", "template-char")):
-            return kept
-        if roi_near is not None:
-            return self.merge(roi_cands)
-        cands = cands + roi_cands
+            region = (px + vx - pw * 0.9, py + vy - ph * 1.8, pw * 2.8, ph * 4.6)
+            roi = self._template_candidates(frame_bgr, names=("whole", "char", "sub-"),
+                                            kinds=("gray",), scales=(1.0,), region=region)
+            kept = self.merge(roi)
+            if kept and kept[0].score >= 0.78:
+                return kept
+        else:
+            roi = []
+        # 2) 全图整串+逐字（灰度，降采样缓存）
+        cands = roi + self._template_candidates(frame_bgr, names=("whole", "char"),
+                                                kinds=("gray",), scales=(1.0,))
         kept = self.merge(cands)
-        if not kept or kept[0].score < 0.62:
-            cands += self._template_candidates(frame_bgr, names=("whole", "char"),
-                                               kinds=("highpass",), scales=(1.0,))
-            kept = self.merge(cands)
-        if not kept or kept[0].score < 0.75:
-            cands += self._template_candidates(frame_bgr, names=("sub-",),
-                                               kinds=("gray",), scales=(1.0,))
-            kept = self.merge(cands)
-        if not kept or kept[0].score < 0.62:
-            cands += self._template_candidates(frame_bgr, names=("sub-",),
-                                               kinds=("highpass",), scales=(1.0,))
-            kept = self.merge(cands)
+        if kept and kept[0].score >= 0.72:
+            return kept
+        # 3) 高通整串+逐字（低对比/白字白底）
+        cands += self._template_candidates(frame_bgr, names=("whole", "char"),
+                                           kinds=("highpass",), scales=(1.0,))
+        kept = self.merge(cands)
+        if kept and kept[0].score >= 0.72:
+            return kept
+        # 4) 偏旁半块（左/右/上/下）全图，象限只在仍无候选时
+        cands += self._template_candidates(
+            frame_bgr, names=("sub-left", "sub-right", "sub-top", "sub-bottom"),
+            kinds=("gray",), scales=(1.0,), max_peaks=2)
+        kept = self.merge(cands)
+        if kept and kept[0].score >= 0.68:
+            return kept
+        cands += self._template_candidates(frame_bgr, names=("sub-tl", "sub-tr", "sub-bl", "sub-br"),
+                                           kinds=("gray", "highpass"),
+                                           scales=(1.0,), max_peaks=2)
+        kept = self.merge(cands)
         if (not kept or kept[0].score < 0.55) and self.template_scales != (1.0,):
             cands += self._template_candidates(
-                frame_bgr, scales=tuple(x for x in self.template_scales if x != 1.0))
+                frame_bgr, names=("whole", "char"),
+                scales=tuple(x for x in self.template_scales if x != 1.0))
             kept = self.merge(cands)
         if with_ocr and self.technique != "template" and (not kept or kept[0].score < 0.62):
-            variants = enhance_variants(frame_bgr)
-            cands += self._ocr_candidates(variants)
+            cands += self._ocr_candidates(frame_bgr)
             kept = self.merge(cands)
         return kept
 
@@ -612,6 +713,21 @@ class Recognizer:
             anchor = max(strong, key=lambda c: c.score)
             kept = [c for c in kept
                     if c is anchor or iou(c, anchor) > 0.2 or c.score >= 0.88]
+        # 连续性重排：近预测位置加分，远离且证据弱降分（防19-25秒子块误锁跳走）
+        if self.prev_box and kept:
+            px, py, pw, ph = self.prev_box
+            ex, ey = px + self.velocity[0], py + self.velocity[1]
+            for c in kept:
+                d = ((c.x - ex) ** 2 + (c.y - ey) ** 2) ** 0.5
+                if d < 0.8 * pw:
+                    c.score = round(min(0.97, c.score + 0.08), 4)
+                elif d < 1.2 * pw:
+                    c.score = round(min(0.97, c.score + 0.04), 4)
+                elif d > 4 * pw and c.score < 0.88:
+                    c.score = round(max(0.05, c.score - 0.07), 4)
+                elif d > 2 * pw and "sub-" in c.source:
+                    c.score = round(max(0.05, c.score - 0.10), 4)
+            kept.sort(key=lambda c: -c.score)
         if any(c.status == "normal" for c in kept):
             status = "normal"
         elif kept:
@@ -620,45 +736,72 @@ class Recognizer:
             status = "unrecognized"
         if kept:
             top = kept[0]
-            if self.prev_box:
-                self.velocity = (top.x - self.prev_box[0], top.y - self.prev_box[1])
-            self.prev_box = (top.x, top.y, top.w, top.h)
+            # 只用可信候选更新上一帧位置，速度钳制，弱/错候选不污染轨迹
+            if top.score >= 0.62:
+                accept = True
+                if self.prev_box:
+                    vx = top.x - self.prev_box[0]; vy = top.y - self.prev_box[1]
+                    cap = max(35.0, self.fw * 0.5)
+                    if abs(vx) <= cap and abs(vy) <= cap:
+                        ovx, ovy = self.velocity
+                        self.velocity = (max(-30.0, min(30.0, 0.6 * ovx + 0.4 * vx)),
+                                         max(-30.0, min(30.0, 0.6 * ovy + 0.4 * vy)))
+                    elif top.score >= 0.90 and not any("sub-" in src for src in top.sources):
+                        self.velocity = (0.0, 0.0)  # 强证据跳变：新位置为起点
+                    else:
+                        accept = False  # 弱证据远跳：不污染轨迹，保留预测位置
+                if accept:
+                    self.prev_box = (top.x, top.y, top.w, top.h)
+                    self._reliable_box = self.prev_box
         return status, kept
 
     def recognize_frame(self, frame_bgr):
         t0 = time.time()
+        self._cache = {}
         self.frame_index += 1
         if self.technique == "ocr":
             self.path_counts["ocr"] += 1
             self.last_path = "ocr"
-            variants = enhance_variants(frame_bgr)
-            kept = self.merge(self._ocr_candidates(variants))
+            kept = self.merge(self._ocr_candidates(frame_bgr))
             status, kept = self._finish(kept)
         else:
             fast = self._fast_path(frame_bgr)
             spot = (self.technique == "hybrid" and self.spot_check_every
                     and self.frame_index > 0
                     and self.frame_index % self.spot_check_every == 0)
-            if fast is not None and fast.score >= 0.85 and not spot:
+            if fast is not None and fast.score >= 0.80 and not spot and not self._force_slow:
                 self.path_counts["fast"] += 1
                 self.last_path = "fast"
                 fast.sources = [fast.source]
                 status, kept = self._finish([fast])
-            elif spot and fast is not None and fast.score >= 0.85:
-                # OCR抽查纠偏：1遍全图核对，对不上以OCR为准并保留多候选
+            elif spot and fast is not None and fast.score >= 0.80:
+                # OCR抽查纠偏：识别模型读预测框小图，后台线程跑不阻塞本帧；
+                # 读不出目标字则下一帧强制全图慢路径重定位
                 self.path_counts["spot"] += 1
                 self.last_path = "spot"
-                variants = enhance_variants(frame_bgr)
-                ocr = self._ocr_candidates(variants, passes=1)
+                if self._spot_thread is None or not self._spot_thread.is_alive():
+                    crop_frame = frame_bgr.copy()
+                    box = (fast.x, fast.y, fast.w, fast.h)
+                    def _spot():
+                        try:
+                            txt, conf = ocr_crop_text(self.engines["rec-only"], crop_frame, box)
+                            if self.target not in txt and conf < 0.9:
+                                self._force_slow = True
+                        except Exception:
+                            pass
+                    self._spot_thread = threading.Thread(target=_spot, daemon=True)
+                    self._spot_thread.start()
                 fast.sources = [fast.source]
-                status, kept = self._finish(self.merge([fast] + ocr))
+                status, kept = self._finish([fast])
             else:
                 self.path_counts["slow"] += 1
                 self.last_path = "slow"
+                self._force_slow = False
                 kept = self._slow_path(frame_bgr)
                 if self.prev_box:
                     px, py, pw, ph = self.prev_box
-                    pred = Candidate(px + self.velocity[0], py + self.velocity[1],
+                    pred = Candidate(min(max(px + self.velocity[0], 0), frame_bgr.shape[1] - pw),
+                                     min(max(py + self.velocity[1], 0), frame_bgr.shape[0] - ph),
                                      pw, ph, 0.40, "prev-predicted", "suspected",
                                      self.target, "上一帧位置预测候选")
                     pred.sources = [pred.source]
@@ -724,13 +867,13 @@ def main(argv=None):
     ap.add_argument("--models-dir", default=os.path.join(HERE, "models"))
     ap.add_argument("--no-v5", action="store_true", help="不用 PP-OCRv5_server 复核层")
     ap.add_argument("--ocr-variants", default="original,clahe,inverted")
-    ap.add_argument("--det-limit", type=int, default=640)
+    ap.add_argument("--det-limit", type=int, default=512)
     ap.add_argument("--max-frames", type=int, default=0)
     ap.add_argument("--stride", type=int, default=1)
     ap.add_argument("--first-frame-ocr", action="store_true", help="只识别首帧框内文字")
     ap.add_argument("--technique", choices=("hybrid", "template", "ocr"),
-                    default="hybrid", help="识别技术（默认混合）")
-    ap.add_argument("--ocr-passes", type=int, choices=(0, 1, 3, 5), default=3,
+                    default="template", help="识别技术（默认纯模板，混合第二，纯OCR第三）")
+    ap.add_argument("--ocr-passes", type=int, choices=(0, 1, 3, 5), default=0,
                     help="OCR遍数：1=v6原图 3=v6三增强 5=加v5两遍")
     ap.add_argument("--serve", action="store_true", help="常驻预热服务（首帧读字）")
     ap.add_argument("--spot-check-every", type=int, default=30,
