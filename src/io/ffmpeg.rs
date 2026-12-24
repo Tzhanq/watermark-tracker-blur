@@ -7,6 +7,18 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+
+/// Windows 子进程隐藏窗口（CREATE_NO_WINDOW），不弹黑窗口。
+fn hide_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 pub fn find_ffmpeg() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("WATERMARK_FFMPEG") {
         let pb = PathBuf::from(&p);
@@ -60,12 +72,61 @@ impl VideoInfo {
     }
 }
 
+/// 导出视频编码（UI 下拉：H.264 默认 / H.265）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    H265,
+}
+
+impl VideoCodec {
+    pub fn encoder_name(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "libx264",
+            VideoCodec::H265 => "libx265",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::H265 => "H.265",
+        }
+    }
+}
+
+/// 导出码率模式（UI 下拉：跟随源动态 VBR 默认 / 固定质量 CRF）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BitrateMode {
+    /// 目标=源平均码率的动态 VBR（允许浮动、上限 1.5 倍）；
+    /// 源码率探不到时退回 CRF18。
+    #[default]
+    FollowSource,
+    /// 固定质量 CRF（不看源码率）。
+    FixedQuality { crf: u32 },
+}
+
+impl BitrateMode {
+    pub fn fixed_quality() -> Self {
+        BitrateMode::FixedQuality { crf: 18 }
+    }
+}
+
+/// 编码选项：编码器 + 码率模式。默认 H.264 + 跟随源动态 VBR。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct EncodeOptions {
+    pub codec: VideoCodec,
+    pub bitrate: BitrateMode,
+}
+
 /// 用 `ffmpeg -i` 解析 stderr（不依赖 ffprobe）。
 pub fn probe(ffmpeg: &Path, input: &Path) -> Result<VideoInfo, String> {
     if !input.exists() {
         return Err(format!("输入文件不存在：{}", input.display()));
     }
-    let output = Command::new(ffmpeg)
+    let mut cmd = Command::new(ffmpeg);
+    hide_window(&mut cmd);
+    let output = cmd
         .arg("-hide_banner")
         .arg("-i")
         .arg(input)
@@ -224,7 +285,9 @@ pub fn extract_frame(
     info: &VideoInfo,
     time_sec: f64,
 ) -> Result<RgbFrame, String> {
-    let mut child = Command::new(ffmpeg)
+    let mut cmd = Command::new(ffmpeg);
+    hide_window(&mut cmd);
+    let mut child = cmd
         .args(["-hide_banner", "-v", "error"])
         .arg("-ss")
         .arg(format!("{time_sec:.3}"))
@@ -263,7 +326,9 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn spawn(ffmpeg: &Path, input: &Path, info: &VideoInfo) -> Result<Self, String> {
-        let child = Command::new(ffmpeg)
+        let mut cmd = Command::new(ffmpeg);
+        hide_window(&mut cmd);
+        let child = cmd
             .args(["-hide_banner", "-v", "error"])
             .arg("-i")
             .arg(input)
@@ -324,7 +389,7 @@ impl Encoder {
         output: &Path,
         info: &VideoInfo,
     ) -> Result<Self, String> {
-        Self::spawn_vbr(ffmpeg, input, output, info, info.video_bitrate_bps)
+        Self::spawn_with_options(ffmpeg, input, output, info, EncodeOptions::default())
     }
 
     /// 动态码率 VBR：目标=源平均码率，允许浮动，上限 1.5 倍、缓冲 2 倍；
@@ -336,7 +401,32 @@ impl Encoder {
         info: &VideoInfo,
         target_bps: Option<u64>,
     ) -> Result<Self, String> {
+        let bitrate = match target_bps {
+            Some(_) => BitrateMode::FollowSource,
+            None => BitrateMode::fixed_quality(),
+        };
+        Self::spawn_with_options(
+            ffmpeg,
+            input,
+            output,
+            info,
+            EncodeOptions { codec: VideoCodec::H264, bitrate },
+        )
+    }
+
+    /// 按编码选项启动编码：H.264(libx264)/H.265(libx265) ×
+    /// 跟随源动态 VBR / 固定质量 CRF。
+    /// H.265 写 MP4/MOV 时打 hvc1 标签（苹果设备/QuickTime 兼容）；
+    /// MKV 不需要标签。音频兼容规则不变。
+    pub fn spawn_with_options(
+        ffmpeg: &Path,
+        input: &Path,
+        output: &Path,
+        info: &VideoInfo,
+        options: EncodeOptions,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(ffmpeg);
+        hide_window(&mut cmd);
         cmd.args(["-hide_banner", "-v", "error", "-y"])
             .args(["-f", "rawvideo", "-pix_fmt", "rgb24"])
             .arg("-s")
@@ -376,18 +466,35 @@ impl Encoder {
             .arg(format!(
                 "scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format={pix_fmt}"
             ))
-            .args(["-c:v", "libx264", "-preset", "medium"]);
-        match target_bps {
-            Some(bps) if bps >= 10_000 => {
-                cmd.arg("-b:v")
-                    .arg(bps.to_string())
-                    .arg("-maxrate")
-                    .arg(((bps as f64 * 1.5) as u64).to_string())
-                    .arg("-bufsize")
-                    .arg((bps * 2).to_string());
+            .args(["-c:v", options.codec.encoder_name(), "-preset", "medium"]);
+        if options.codec == VideoCodec::H265 {
+            // libx265 默认往 stderr 打编码日志，压到 error 保持管道干净
+            cmd.args(["-x265-params", "log-level=error"]);
+            let ext = output
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if ext == "mp4" || ext == "mov" {
+                cmd.args(["-tag:v", "hvc1"]);
             }
-            _ => {
-                cmd.args(["-crf", "18"]);
+        }
+        match options.bitrate {
+            BitrateMode::FollowSource => match info.video_bitrate_bps {
+                Some(bps) if bps >= 10_000 => {
+                    cmd.arg("-b:v")
+                        .arg(bps.to_string())
+                        .arg("-maxrate")
+                        .arg(((bps as f64 * 1.5) as u64).to_string())
+                        .arg("-bufsize")
+                        .arg((bps * 2).to_string());
+                }
+                // 源码率探不到：退回固定质量 CRF18
+                _ => {
+                    cmd.args(["-crf", "18"]);
+                }
+            },
+            BitrateMode::FixedQuality { crf } => {
+                cmd.args(["-crf", &crf.to_string()]);
             }
         }
         cmd.args([
@@ -463,5 +570,14 @@ mod bitrate_tests {
         assert_eq!(info.video_bitrate_bps, Some(1_247_000));
         assert_eq!(parse_kbps("2.5 Mb/s"), Some(2_500_000));
         assert_eq!(parse_kbps("N/A"), None);
+    }
+
+    #[test]
+    fn encode_options_default_h264_follow_source() {
+        let o = EncodeOptions::default();
+        assert_eq!(o.codec, VideoCodec::H264);
+        assert_eq!(o.bitrate, BitrateMode::FollowSource);
+        assert_eq!(VideoCodec::H265.encoder_name(), "libx265");
+        assert_eq!(BitrateMode::fixed_quality(), BitrateMode::FixedQuality { crf: 18 });
     }
 }

@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use watermark_tracker_blur::core::frame::Rect;
+use watermark_tracker_blur::io::ffmpeg::{BitrateMode, VideoCodec};
 use watermark_tracker_blur::io::pipeline::{export_with_boxes, ExportOptions};
 use watermark_tracker_blur::io::recognize::{first_frame_ocr, recognize_video};
 
@@ -44,6 +45,8 @@ fn main() {
             blur_radius: 18,
             feather: 6.0,
             corner: 10.0,
+            codec: VideoCodec::H264,
+            bitrate: BitrateMode::FollowSource,
         },
         &|d, t| println!("导出进度 {d}/{t}"),
         &cancel,

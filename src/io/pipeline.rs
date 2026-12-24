@@ -2,7 +2,12 @@
 //! 不确定帧段先缓存，等后续确定帧出现后回补复检再按序写出（规格 7）；
 //! 缓存超上限则该段直接报不确定并继续，不爆内存、不悄悄放过。
 
-use super::ffmpeg::{extract_frame, find_ffmpeg, probe, Decoder, Encoder, VideoInfo};
+use super::ffmpeg::{
+    extract_frame, find_ffmpeg, probe, BitrateMode, Decoder, EncodeOptions, Encoder, VideoCodec,
+    VideoInfo,
+};
+
+pub use super::ffmpeg::{BitrateMode as ExportBitrateMode, VideoCodec as ExportVideoCodec};
 use crate::core::blur::blur_rect;
 use crate::core::frame::{GrayImage, Rect, RgbFrame};
 use crate::core::layout::WatermarkLayout;
@@ -369,6 +374,10 @@ pub struct ExportOptions {
     pub blur_radius: u32,
     pub feather: f32,
     pub corner: f32,
+    /// 视频编码下拉：H.264（默认）/ H.265(libx265)
+    pub codec: VideoCodec,
+    /// 码率模式下拉：跟随源动态 VBR（默认）/ 固定质量 CRF
+    pub bitrate: BitrateMode,
 }
 
 #[derive(Clone, Debug)]
@@ -377,8 +386,11 @@ pub struct ExportReport {
     pub total_frames: u64,
     pub blurred_frames: u64,
     pub output: PathBuf,
-    /// 实际使用的目标码率；None=探不到源码率退回 CRF18
+    /// 实际使用的目标码率；固定质量模式或探不到源码率时为 None
     pub target_bitrate_bps: Option<u64>,
+    /// 实际使用的编码与码率模式
+    pub codec: VideoCodec,
+    pub bitrate: BitrateMode,
 }
 
 fn validate_io(input: &Path, output: &Path) -> Result<(), String> {
@@ -411,7 +423,8 @@ fn validate_io(input: &Path, output: &Path) -> Result<(), String> {
 }
 
 /// v2 导出：原分辨率/原帧率，边距/强度/羽化/圆角真实生效，
-/// 动态 VBR 对齐源平均码率（探不到退回 CRF18），音频兼容复制/不兼容转 AAC。
+/// 编码 H.264/H.265、码率跟随源动态 VBR（探不到退回 CRF18）/固定质量 CRF，
+/// 音频兼容复制/不兼容转 AAC。
 pub fn export_with_boxes(
     opts: &ExportOptions,
     progress: &dyn Fn(u64, u64),
@@ -421,10 +434,19 @@ pub fn export_with_boxes(
     validate_io(&opts.input, &opts.output).map_err(err)?;
     let ffmpeg = find_ffmpeg().map_err(err)?;
     let info = probe(&ffmpeg, &opts.input).map_err(err)?;
-    let target = info.video_bitrate_bps;
+    let target = match opts.bitrate {
+        BitrateMode::FollowSource => info.video_bitrate_bps,
+        BitrateMode::FixedQuality { .. } => None,
+    };
     let mut decoder = Decoder::spawn(&ffmpeg, &opts.input, &info).map_err(err)?;
-    let mut encoder =
-        Encoder::spawn_vbr(&ffmpeg, &opts.input, &opts.output, &info, target).map_err(err)?;
+    let mut encoder = Encoder::spawn_with_options(
+        &ffmpeg,
+        &opts.input,
+        &opts.output,
+        &info,
+        EncodeOptions { codec: opts.codec, bitrate: opts.bitrate },
+    )
+    .map_err(err)?;
     let estimated = info.estimated_frames().max(1);
     let mut frame_index: u64 = 0;
     let mut blurred_frames: u64 = 0;
@@ -477,5 +499,7 @@ pub fn export_with_boxes(
         blurred_frames,
         output: opts.output.clone(),
         target_bitrate_bps: target,
+        codec: opts.codec,
+        bitrate: opts.bitrate,
     })
 }

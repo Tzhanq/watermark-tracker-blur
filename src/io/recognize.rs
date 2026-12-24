@@ -58,6 +58,18 @@ fn search_up(base: &Path, rel: &str) -> Option<PathBuf> {
     None
 }
 
+
+/// Windows 子进程隐藏窗口（CREATE_NO_WINDOW），不弹黑窗口。
+fn hide_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 pub fn find_recognizer() -> Result<RecognizerPaths, String> {
     let bases: Vec<PathBuf> = [exe_dir(), std::env::current_dir().ok(), Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")))]
         .into_iter()
@@ -124,37 +136,65 @@ fn box_arg(b: Rect) -> String {
     format!("{:.1},{:.1},{:.1},{:.1}", b.x, b.y, b.w, b.h)
 }
 
-/// 首帧 OCR：读框内文字，返回 (文字, 分数)。
+/// 首帧 OCR：只识别框内小图，结果走 JSON 文件传递（编码不坏）。
 pub fn first_frame_ocr(input: &Path, first_box: Rect) -> Result<(String, f32), String> {
     let paths = find_recognizer()?;
+    let out_path = std::env::temp_dir().join(format!(
+        "watermark-first-frame-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
     let mut cmd = Command::new(&paths.python);
     cmd.env_remove("PYTHONHOME").env_remove("PYTHONPATH");
+    hide_window(&mut cmd);
     cmd.arg(&paths.script)
         .arg("--input").arg(input)
         .arg("--box").arg(box_arg(first_box))
-        .arg("--first-frame-ocr");
+        .arg("--first-frame-ocr")
+        .arg("--out").arg(&out_path);
     if let Some(m) = &paths.models_dir {
         cmd.arg("--models-dir").arg(m);
     }
     let out = cmd.output().map_err(|e| format!("运行识别子进程失败：{e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
+        let _ = std::fs::remove_file(&out_path);
         return Err(format!(
             "首帧识别失败：{}",
             String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("未知错误")
         ));
     }
-    let text = json_string(&stdout, "first_frame_text").unwrap_or_default();
-    let score = json_number(&stdout, "score").unwrap_or(0.0) as f32;
+    let json = std::fs::read_to_string(&out_path)
+        .map_err(|e| format!("读首帧识别结果失败：{e}"))?;
+    let _ = std::fs::remove_file(&out_path);
+    let text = json_string(&json, "first_frame_text").unwrap_or_default();
+    let score = json_number(&json, "score").unwrap_or(0.0) as f32;
     Ok((text, score))
 }
 
-/// 全视频逐帧识别。progress(done,total) 每帧回调；cancel 置位则杀子进程。
+
+/// 兼容旧调用：默认混合技术、OCR 3 遍。
 pub fn recognize_video(
     input: &Path,
     text: &str,
     first_box: Rect,
     total_hint: usize,
+    progress: &dyn Fn(usize, usize),
+    cancel: &AtomicBool,
+) -> Result<RecognitionResult, String> {
+    recognize_video_with_options(input, text, first_box, total_hint, "hybrid", 3, progress, cancel)
+}
+
+/// 全视频逐帧识别。progress(done,total) 每帧回调；cancel 置位则杀子进程。
+pub fn recognize_video_with_options(
+    input: &Path,
+    text: &str,
+    first_box: Rect,
+    total_hint: usize,
+    technique: &str,
+    ocr_passes: u32,
     progress: &dyn Fn(usize, usize),
     cancel: &AtomicBool,
 ) -> Result<RecognitionResult, String> {
@@ -169,11 +209,14 @@ pub fn recognize_video(
     ));
     let mut cmd = Command::new(&paths.python);
     cmd.env_remove("PYTHONHOME").env_remove("PYTHONPATH");
+    hide_window(&mut cmd);
     cmd.arg(&paths.script)
         .arg("--input").arg(input)
         .arg("--text").arg(text)
         .arg("--box").arg(box_arg(first_box))
         .arg("--out").arg(&out_path)
+        .arg("--technique").arg(technique)
+        .arg("--ocr-passes").arg(ocr_passes.to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(m) = &paths.models_dir {
