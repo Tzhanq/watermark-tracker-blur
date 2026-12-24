@@ -225,4 +225,4 @@ jobs:
               gh release delete-asset $env:RELEASE_TAG $name --yes
             }
           }
-          gh release view $env:RELEASE_TAG --json assets --jq ".assets[] | .name + \" \" + (.size|tostring)"
+          gh release view $env:RELEASE_TAG --json assets --jq '.assets[] | .name'
