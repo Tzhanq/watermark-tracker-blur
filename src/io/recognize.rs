@@ -234,6 +234,42 @@ fn box_arg(b: Rect) -> String {
     format!("{:.1},{:.1},{:.1},{:.1}", b.x, b.y, b.w, b.h)
 }
 
+/// 把当前预览帧的框内小图写成 BMP 临时文件，首帧 OCR 只识别小图不读整帧视频。
+pub fn write_crop_bmp(rgb: &[u8], width: u32, height: u32, b: Rect) -> Result<PathBuf, String> {
+    let pad = 8i32;
+    let x0 = ((b.x as i32) - pad).max(0) as u32;
+    let y0 = ((b.y as i32) - pad).max(0) as u32;
+    let x1 = ((b.x + b.w) as i32 + pad).clamp(0, width as i32) as u32;
+    let y1 = ((b.y + b.h) as i32 + pad).clamp(0, height as i32) as u32;
+    if x1 <= x0 || y1 <= y0 { return Err("框选区域为空".into()); }
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    let row = ((cw * 3 + 3) / 4) * 4;
+    let data_len = row * ch;
+    let mut out: Vec<u8> = Vec::with_capacity(54 + data_len as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(54 + data_len).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(cw as i32).to_le_bytes());
+    out.extend_from_slice(&(-(ch as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&[0; 24]);
+    for y in y0..y1 {
+        let start = out.len();
+        for x in x0..x1 {
+            let i = ((y * width + x) * 3) as usize;
+            if i + 2 < rgb.len() { out.extend_from_slice(&[rgb[i + 2], rgb[i + 1], rgb[i]]); }
+            else { out.extend_from_slice(&[0, 0, 0]); }
+        }
+        while (out.len() - start) < row as usize { out.push(0); }
+    }
+    let path = std::env::temp_dir().join(format!("watermark-crop-{}.bmp", std::process::id()));
+    std::fs::write(&path, out).map_err(|e| format!("写首帧小图失败：{e}"))?;
+    Ok(path)
+}
+
 /// 首帧 OCR：走常驻预热服务，框选松手≤0.5秒出字；超时杀服务并报真实原因。
 pub fn first_frame_ocr(input: &Path, first_box: Rect) -> Result<(String, f32), String> {
     use std::sync::atomic::AtomicU64;
@@ -299,7 +335,7 @@ pub fn recognize_video(
     progress: &dyn Fn(usize, usize),
     cancel: &AtomicBool,
 ) -> Result<RecognitionResult, String> {
-    recognize_video_with_options(input, text, first_box, total_hint, "hybrid", 3, progress, cancel)
+    recognize_video_with_options(input, text, first_box, total_hint, "hybrid", 3, 1, None, progress, cancel)
 }
 
 /// 全视频逐帧识别。progress(done,total) 每帧回调；cancel 置位则杀子进程。
@@ -310,6 +346,8 @@ pub fn recognize_video_with_options(
     total_hint: usize,
     technique: &str,
     ocr_passes: u32,
+    max_boxes: u32,
+    pause_file: Option<&Path>,
     progress: &dyn Fn(usize, usize),
     cancel: &AtomicBool,
 ) -> Result<RecognitionResult, String> {
@@ -333,12 +371,16 @@ pub fn recognize_video_with_options(
         .arg("--out").arg(&out_path)
         .arg("--technique").arg(technique)
         .arg("--ocr-passes").arg(ocr_passes.to_string())
+        .arg("--max-boxes").arg(max_boxes.clamp(1,5).to_string())
         // GUI 无控制台，继承的 stdin 是无效句柄，子进程碰它会 Errno22；明确给空 stdin
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(m) = &paths.models_dir {
         cmd.arg("--models-dir").arg(m);
+    }
+    if let Some(pf) = pause_file {
+        cmd.arg("--pause-file").arg(pf);
     }
     let mut child = cmd.spawn().map_err(|e| { crate::log::log(&format!("识别子进程spawn失败: {e}")); format!("启动识别子进程失败：{e}") })?;
     crate::log::log(&format!("识别子进程已spawn pid={} out={} cwd={:?}", child.id(), out_path.display(), std::env::current_dir().ok()));
@@ -349,6 +391,22 @@ pub fn recognize_video_with_options(
     let (etx, erx) = channel::<String>();
     if let Some(stderr) = child.stderr.take() {
         spawn_line_reader(stderr, etx);
+    }
+    // 子进程 stderr 逐行进运行日志（崩溃原因可查），同时保留尾部报错
+    let err_tail: std::sync::Arc<Mutex<Vec<String>>> = std::sync::Arc::new(Mutex::new(Vec::new()));
+    {
+        let tail = err_tail.clone();
+        std::thread::spawn(move || {
+            while let Ok(l) = erx.recv() {
+                if !l.trim().is_empty() {
+                    crate::log::log(&format!("识别子进程stderr: {l}"));
+                    if let Ok(mut v) = tail.lock() {
+                        v.push(l);
+                        if v.len() > 50 { v.remove(0); }
+                    }
+                }
+            }
+        });
     }
     let mut done = 0usize;
     let mut cancelled = false;
@@ -392,10 +450,9 @@ pub fn recognize_video_with_options(
         return Err("已终止识别（尚无已识别帧）。".to_string());
     }
     if !status.success() {
-        let mut err_lines: Vec<String> = Vec::new();
-        while let Ok(l) = erx.try_recv() {
-            err_lines.push(l);
-        }
+        std::thread::sleep(Duration::from_millis(200));
+        let err_lines: Vec<String> = err_tail.lock().map(|v| v.clone()).unwrap_or_default();
+        crate::log::log(&format!("识别子进程崩溃 status={status} stderr尾部: {}", err_lines.join(" | ")));
         let _ = std::fs::remove_file(&out_path);
         let detail = err_lines.iter().rev()
             .find(|l| !l.trim().is_empty())

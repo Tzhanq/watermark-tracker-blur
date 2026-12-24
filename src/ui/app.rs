@@ -10,7 +10,7 @@ use crate::core::frame::Rect as ImgRect;
 use crate::io::ffmpeg::{extract_frame, find_ffmpeg, probe, VideoInfo};
 use crate::io::pipeline::{export_with_boxes, ExportOptions, ExportReport, ProcessError};
 use crate::io::ffmpeg::{BitrateMode, VideoCodec};
-use crate::io::recognize::{first_frame_ocr, recognize_video_with_options, warmup_ocr, RecognitionResult};
+use crate::io::recognize::{first_frame_ocr, recognize_video_with_options, warmup_ocr, write_crop_bmp, RecognitionResult};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,6 +71,27 @@ struct RecShared {
 struct OcrShared {
     result: Option<Result<(String, f32), String>>,
     running: bool,
+}
+
+fn settings_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() { return dir.join("settings.cfg"); }
+    }
+    std::env::temp_dir().join("watermark-settings.cfg")
+}
+fn load_technique_idx() -> usize {
+    std::fs::read_to_string(settings_path()).ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("technique=")).map(|v| v.trim().to_string()))
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v <= 2)
+        .unwrap_or(1) // 默认混合
+}
+fn save_technique_idx(idx: usize) {
+    let _ = std::fs::write(settings_path(), format!("technique={idx}\n"));
+}
+
+fn pause_file_path() -> PathBuf {
+    std::env::temp_dir().join(format!("watermark-pause-{}.flag", std::process::id()))
 }
 
 #[derive(Clone, Copy)]
@@ -147,7 +168,13 @@ pub struct App {
     corner: f32,
     format_idx: usize,
     technique_idx: usize, // 0纯模板(默认) 1混合 2纯OCR
-    passes_idx: usize,    // 0=1遍 1=3遍 2=5遍
+    passes_idx: usize,    // 0..4 = 1..5遍
+    max_boxes_idx: usize, // 0..4 = 每帧最多1..5框，默认0=1框
+    propagate_manual: bool, // 手动改一帧前后重新框选
+    propagate_idx: usize, // 0..5 = 前后0.3/0.5/1/1.5/2/3秒，默认4=2秒
+    pending_manual: Option<(usize, egui::Vec2, egui::Vec2)>, // 待传播(帧,位移,手动框大小)
+    propagate_dir_idx: usize, // 0只向前 1只向后 2前后都改(默认)
+    rec_paused: bool,
     codec_idx: usize,     // 0 H.264 1 H.265
     bitrate_idx: usize,   // 0跟随源 1固定质量
     open_dropdown: Option<usize>,
@@ -176,7 +203,7 @@ pub struct App {
     zoom: f32,
     pan: egui::Vec2,
     // 拖动状态
-    drag_box: Option<(u64, egui::Vec2, bool)>, // id, 抓取偏移(归一化), 是否已记撤销点
+    drag_box: Option<(u64, egui::Vec2, bool, egui::Rect)>, // id, 抓取偏移, 已记撤销, 起始框
     create_start: Option<egui::Pos2>,          // 归一化
     create_current: Option<egui::Pos2>,
     pan_drag: Option<egui::Pos2>,
@@ -211,8 +238,14 @@ impl Default for App {
             feather: 6.0,
             corner: 10.0,
             format_idx: 0,
-            technique_idx: 0,
-            passes_idx: 1,
+            technique_idx: load_technique_idx(), // 默认混合(1)，恢复上次选择
+            passes_idx: 2,
+            max_boxes_idx: 0,
+            propagate_manual: true,
+            propagate_idx: 4,
+            pending_manual: None,
+            propagate_dir_idx: 2,
+            rec_paused: false,
             codec_idx: 0,
             bitrate_idx: 0,
             open_dropdown: None,
@@ -256,7 +289,8 @@ impl Default for App {
             last_window_rect: None,
             screenshot_path: std::env::var("WATERMARK_UI_SCREENSHOT").ok(),
         };
-        // 不在启动时预热：纯模板模式全程零OCR；混合/纯OCR加载视频时才预热。
+        // 软件打开立即后台预热OCR，框选松手只走请求（首帧≤0.3秒目标）。
+        warmup_ocr();
         if std::env::var("WATERMARK_UI_THEME").as_deref() == Ok("light") {
             app.dark = false;
         }
@@ -553,8 +587,21 @@ impl App {
         }
         self.first_frame_hint = "首帧识别中…".to_string();
         let shared = self.ocr_shared.clone();
+        // 只裁框内小图识别，不读整帧视频（首帧速度根源之一）
+        let crop = self.preview_rgb.as_ref().and_then(|(w, h, rgb)| {
+            write_crop_bmp(rgb, *w, *h, anchor).ok().map(|p| {
+                let info = self.info.as_ref();
+                let (vw, vh) = info.map(|i| (i.width, i.height)).unwrap_or((*w, *h));
+                let sx = *w as f32 / vw.max(1) as f32;
+                let sy = *h as f32 / vh.max(1) as f32;
+                (p, ImgRect::new(0.0, 0.0, (anchor.w * sx) + 16.0, (anchor.h * sy) + 16.0))
+            })
+        });
         std::thread::spawn(move || {
-            let result = first_frame_ocr(&path, anchor);
+            let result = match crop {
+                Some((cp, cb)) => first_frame_ocr(&cp, cb),
+                None => first_frame_ocr(&path, anchor),
+            };
             if let Ok(mut o) = shared.lock() {
                 o.running = false;
                 o.result = Some(result);
@@ -615,7 +662,41 @@ impl App {
         self.status = "已清除视频，可重新选择或拖入。".to_string();
     }
 
+    fn apply_manual_propagation(&mut self) {
+        let Some((frame, delta, manual_size)) = self.pending_manual.take() else { return };
+        self.push_undo();
+        let secs = [0.3f64, 0.5, 1.0, 1.5, 2.0, 3.0][self.propagate_idx.min(5)];
+        let span = (self.fps.max(1.0) * secs).round() as usize;
+        // 方向：只向前=当前帧往前，只向后=当前帧往后，前后都改；当前帧无论如何都改
+        let (lo, hi) = match self.propagate_dir_idx {
+            0 => (frame.saturating_sub(span), frame),
+            1 => (frame, (frame + span).min(self.frames.len().saturating_sub(1))),
+            _ => (frame.saturating_sub(span), (frame + span).min(self.frames.len().saturating_sub(1))),
+        };
+        for fi in lo..=hi {
+            if fi == frame { continue; }
+            for bb in self.frames[fi].iter_mut() {
+                if bb.kind != BoxKind::FalsePositive {
+                    // 手动框大小优先（大或小都听用户的），覆盖自动识别大小
+                    let size = manual_size;
+                    let min = egui::pos2(
+                        (bb.rect.left() + delta.x).clamp(-0.2, 1.0),
+                        (bb.rect.top() + delta.y).clamp(-0.2, 1.0),
+                    );
+                    bb.rect = egui::Rect::from_min_size(min, size);
+                    bb.kind = BoxKind::Manual;
+                }
+            }
+        }
+        crate::log::log(&format!("手动修正传播: 帧{frame} 前后{secs}秒 ({lo}-{hi}) 位移={:.3},{:.3}", delta.x, delta.y));
+        self.status = format!("已对前后{secs}秒按修正位置重新框选（Ctrl+Z可撤销）。");
+    }
+
     fn start_recognition(&mut self) {
+        if self.recognized() {
+            self.status = "已识别完成，保留现有结果，不重新识别。清除视频后可重新识别。".to_string();
+            return;
+        }
         if self.text.trim().is_empty() {
             self.status = "请先填写水印文字（或点「首帧识别」）。".to_string();
             return;
@@ -636,7 +717,11 @@ impl App {
         let text = self.text.trim().to_string();
         let total_hint = self.total_frames;
         let technique = ["template", "hybrid", "ocr"][self.technique_idx.min(2)].to_string();
-        let ocr_passes = if self.technique_idx == 0 { 0 } else { [1u32, 3, 5][self.passes_idx.min(2)] };
+        let ocr_passes = if self.technique_idx == 0 { 0 } else { (self.passes_idx.min(4) + 1) as u32 };
+        let max_boxes = (self.max_boxes_idx.min(4) + 1) as u32;
+        let pause_file = pause_file_path();
+        let _ = std::fs::remove_file(&pause_file);
+        self.rec_paused = false;
         std::thread::spawn(move || {
             let sp = shared.clone();
             let progress = move |done: usize, total: usize| {
@@ -644,13 +729,13 @@ impl App {
                     r.progress = (done, total);
                 }
             };
-            let result = recognize_video_with_options(&path, &text, anchor, total_hint, &technique, ocr_passes, &progress, &cancel);
+            let result = recognize_video_with_options(&path, &text, anchor, total_hint, &technique, ocr_passes, max_boxes, Some(&pause_file), &progress, &cancel);
             if let Ok(mut r) = shared.lock() {
                 r.running = false;
                 r.result = Some(result);
             }
         });
-        crate::log::log(&format!("开始识别: 技术={} OCR遍数={} 文字={:?} 锚框={:.0},{:.0},{:.0},{:.0} 总帧={}", ["template","hybrid","ocr"][self.technique_idx.min(2)], if self.technique_idx==0 {0} else {[1,3,5][self.passes_idx.min(2)]}, self.text.trim(), anchor.x, anchor.y, anchor.w, anchor.h, self.total_frames));
+        crate::log::log(&format!("开始识别: 技术={} OCR遍数={} 文字={:?} 锚框={:.0},{:.0},{:.0},{:.0} 总帧={}", ["template","hybrid","ocr"][self.technique_idx.min(2)], if self.technique_idx==0 {0} else {self.passes_idx.min(4)+1}, self.text.trim(), anchor.x, anchor.y, anchor.w, anchor.h, self.total_frames));
         self.phase = Phase::Recognizing;
         self.phase_started = Some(Instant::now());
         self.status = "识别中…逐帧全画面识别 0 帧".to_string();
@@ -690,6 +775,8 @@ impl App {
             .as_ref()
             .map(|i| (i.width as f32, i.height as f32))
             .unwrap_or((1.0, 1.0));
+        // 框大小以用户框选为准全局锁定：候选只取位置，大小统一锚框
+        let locked = self.anchor_box_px().map(|a| (a.w / vw, a.h / vh));
         let mut frames: Vec<Vec<EditBox>> = Vec::with_capacity(total);
         for cands in &res.frames {
             let mut boxes = Vec::new();
@@ -697,10 +784,13 @@ impl App {
                 let id = self.alloc_id();
                 boxes.push(EditBox {
                     id,
-                    rect: egui::Rect::from_min_max(
-                        egui::pos2(c.rect.x / vw, c.rect.y / vh),
-                        egui::pos2(c.rect.right() / vw, c.rect.bottom() / vh),
-                    ),
+                    rect: {
+                        let (lw, lh) = locked.unwrap_or((c.rect.w / vw, c.rect.h / vh));
+                        egui::Rect::from_min_size(
+                            egui::pos2(c.rect.x / vw, c.rect.y / vh),
+                            egui::vec2(lw, lh),
+                        )
+                    },
                     kind: if c.suspected {
                         BoxKind::FalsePositive
                     } else {
@@ -1371,14 +1461,17 @@ impl App {
     fn draw_dropdown_overlay(&mut self, ui: &mut egui::Ui, l: Layout, pal: &Palette) {
         let Some(open) = self.open_dropdown else { return };
         // (框x, 框y, 框宽, 选项, 当前下标)
-        let specs: [(f32, f32, f32, &[&str], usize); 5] = [
-            (36.0, 318.0, 196.0, &["纯模板跟踪", "混合（模板+OCR纠偏）", "纯OCR文字识别"], self.technique_idx),
-            (244.0, 318.0, 92.0, &["1 遍", "3 遍", "5 遍"], self.passes_idx),
+        let specs: [(f32, f32, f32, &[&str], usize); 8] = [
+            (36.0, 318.0, 144.0, &["纯模板跟踪", "混合（模板+OCR纠偏）", "纯OCR文字识别"], self.technique_idx),
+            (188.0, 318.0, 72.0, &["1 遍", "2 遍", "3 遍", "4 遍", "5 遍"], self.passes_idx),
+            (268.0, 318.0, 68.0, &["1 框", "2 框", "3 框", "4 框", "5 框"], self.max_boxes_idx),
+            (176.0, 688.0, 76.0, &["前后0.3秒", "前后0.5秒", "前后1秒", "前后1.5秒", "前后2秒", "前后3秒"], self.propagate_idx),
+            (252.0, 668.0, 84.0, &["只向前", "只向后", "前后都改"], self.propagate_dir_idx),
             (36.0, 558.0, 92.0, &["MP4", "MKV", "MOV"], self.format_idx),
             (140.0, 558.0, 92.0, &["H.264", "H.265"], self.codec_idx),
             (244.0, 558.0, 92.0, &["跟随源", "固定质量"], self.bitrate_idx),
         ];
-        let (x, y, w, options, current) = specs[open.min(4)];
+        let (x, y, w, options, current) = specs[open.min(7)];
         let painter = ui.painter().clone();
         let h = options.len() as f32 * 34.0;
         let rect = l.r(x, y + 36.0, x + w, y + 36.0 + h);
@@ -1401,6 +1494,7 @@ impl App {
                 match open {
                     0 => {
                         self.technique_idx = i;
+                        save_technique_idx(i);
                         if i != 0 {
                             warmup_ocr();
                         }
@@ -1413,7 +1507,10 @@ impl App {
                         }
                     }
                     3 => self.codec_idx = i,
-                    _ => self.bitrate_idx = i,
+                    4 => self.bitrate_idx = i,
+                    5 => self.max_boxes_idx = i,
+                    6 => self.propagate_idx = i,
+                    _ => self.propagate_dir_idx = i,
                 }
                 self.open_dropdown = None;
             }
@@ -1436,7 +1533,13 @@ impl App {
         if self.button(ui, l, "clear_video", l.r(158.0, 158.0, 242.0, 194.0), "清除视频", pal.btn, pal.btn_text, 15.0, self.input_path.is_some()) {
             self.clear_video();
         }
-        text(&painter, l, 250.0, 166.0, &self.video_meta.clone(), 13.0, pal.muted);
+        // 视频信息放不下时两行：上一行分辨率，下一行大小，不溢出面板
+        if let Some((res, size)) = self.video_meta.clone().split_once('·') {
+            text(&painter, l, 250.0, 156.0, res.trim(), 12.0, pal.muted);
+            text(&painter, l, 250.0, 174.0, size.trim(), 12.0, pal.muted);
+        } else {
+            text(&painter, l, 250.0, 166.0, &self.video_meta.clone(), 13.0, pal.muted);
+        }
 
         text(&painter, l, 36.0, 208.0, "水印文字（首帧自动识别，可修改）", 15.0, pal.text);
         let mut txt = self.text.clone();
@@ -1455,16 +1558,21 @@ impl App {
         text(&painter, l, 36.0, 282.0, &self.first_frame_hint.clone(), 13.0, egui::Color32::from_rgb(80, 200, 130));
 
         text(&painter, l, 36.0, 298.0, "识别技术", 14.0, pal.text);
-        text(&painter, l, 244.0, 298.0, "OCR 遍数", 14.0, pal.text);
-        let techniques = ["纯模板跟踪", "混合（模板+OCR纠偏）", "纯OCR文字识别"];
-        if self.dropdown(ui, l, pal, 0, l.r(36.0, 318.0, 232.0, 352.0), techniques[self.technique_idx.min(2)]) {
+        text(&painter, l, 188.0, 298.0, "OCR遍数", 14.0, pal.text);
+        text(&painter, l, 268.0, 298.0, "每帧框数", 14.0, pal.text);
+        let techniques = ["纯模板", "混合", "纯OCR"];
+        if self.dropdown(ui, l, pal, 0, l.r(36.0, 318.0, 180.0, 352.0), techniques[self.technique_idx.min(2)]) {
             self.open_dropdown = if self.open_dropdown == Some(0) { None } else { Some(0) };
         }
-        let passes = ["1 遍", "3 遍", "5 遍"];
+        let passes = ["1 遍", "2 遍", "3 遍", "4 遍", "5 遍"];
         let pure_template = self.technique_idx == 0;
-        let passes_value = if pure_template { "0 遍（关闭）" } else { passes[self.passes_idx.min(2)] };
-        if self.dropdown_enabled(ui, l, pal, 1, l.r(244.0, 318.0, 336.0, 352.0), passes_value, !pure_template) {
+        let passes_value = if pure_template { "0遍关" } else { passes[self.passes_idx.min(4)] };
+        if self.dropdown_enabled(ui, l, pal, 1, l.r(188.0, 318.0, 260.0, 352.0), passes_value, !pure_template) {
             self.open_dropdown = if self.open_dropdown == Some(1) { None } else { Some(1) };
+        }
+        let maxb = ["1 框", "2 框", "3 框", "4 框", "5 框"];
+        if self.dropdown(ui, l, pal, 5, l.r(268.0, 318.0, 336.0, 352.0), maxb[self.max_boxes_idx.min(4)]) {
+            self.open_dropdown = if self.open_dropdown == Some(5) { None } else { Some(5) };
         }
 
         let mut v = self.padding;
@@ -1505,17 +1613,46 @@ impl App {
         self.text_input(ui, l, pal, l.r(36.0, 630.0, 336.0, 666.0), &mut out, 14.0);
         self.output_name = out;
 
-        if self.checkbox(ui, l, "direct_export", 36.0, 680.0, "识别后直接导出（跳过预览）", self.direct_export, pal.text, pal) {
+        if self.checkbox(ui, l, "direct_export", 36.0, 672.0, "识别后直接导出（跳过预览）", self.direct_export, pal.text, pal) {
             self.direct_export = !self.direct_export;
+        }
+        let prop_dirs = ["只向前", "只向后", "前后都改"];
+        if self.dropdown_enabled(ui, l, pal, 7, l.r(252.0, 668.0, 336.0, 688.0), prop_dirs[self.propagate_dir_idx.min(2)], self.propagate_manual) {
+            self.open_dropdown = if self.open_dropdown == Some(7) { None } else { Some(7) };
+        }
+        if self.checkbox(ui, l, "propagate", 36.0, 692.0, "手动改一帧重新框选", self.propagate_manual, pal.text, pal) {
+            self.propagate_manual = !self.propagate_manual;
+        }
+        let prop_ranges = ["前后0.3秒", "前后0.5秒", "前后1秒", "前后1.5秒", "前后2秒", "前后3秒"];
+        if self.dropdown_enabled(ui, l, pal, 6, l.r(176.0, 688.0, 252.0, 712.0), prop_ranges[self.propagate_idx.min(5)], self.propagate_manual) {
+            self.open_dropdown = if self.open_dropdown == Some(6) { None } else { Some(6) };
+        }
+        // 手动修正传播专用开始按钮：点它才对前后选定范围重新框选
+        if self.button(ui, l, "propagate_start", l.r(256.0, 688.0, 336.0, 712.0), "开始修正", pal.green, pal.green_text, 13.0, self.propagate_manual && self.pending_manual.is_some()) {
+            self.apply_manual_propagation();
         }
 
         let busy = matches!(self.phase, Phase::Recognizing | Phase::Exporting);
         let start_label = if self.phase == Phase::Recognizing { "识别中…" } else { "开始识别" };
-        if self.button(ui, l, "start", l.r(36.0, 714.0, 232.0, 758.0), start_label, pal.green, pal.green_text, 17.0, !busy) {
+        if self.button(ui, l, "start", l.r(36.0, 714.0, 140.0, 758.0), start_label, pal.green, pal.green_text, 16.0, !busy) {
             self.start_recognition();
+        }
+        let pause_label = if self.rec_paused { "继续识别" } else { "暂停识别" };
+        if self.button(ui, l, "pause_rec", l.r(148.0, 714.0, 236.0, 758.0), pause_label, pal.btn, pal.btn_text, 15.0, self.phase == Phase::Recognizing) {
+            self.rec_paused = !self.rec_paused;
+            if self.rec_paused {
+                let _ = std::fs::write(pause_file_path(), "pause");
+                self.status = "识别已暂停，点继续识别恢复。".to_string();
+            } else {
+                let _ = std::fs::remove_file(pause_file_path());
+                self.status = "继续识别中…".to_string();
+            }
+            crate::log::log(if self.rec_paused { "识别暂停" } else { "识别继续" });
         }
         if self.button(ui, l, "stop_rec", l.r(244.0, 714.0, 336.0, 758.0), "终止识别", pal.red, pal.green_text, 15.0, self.phase == Phase::Recognizing) {
             self.cancel.store(true, Ordering::Relaxed);
+            let _ = std::fs::remove_file(pause_file_path());
+            self.rec_paused = false;
             self.status = "正在终止识别，已识别帧将保留…".to_string();
         }
         let (_, _, unrec) = self.summary();
@@ -1723,8 +1860,12 @@ impl App {
         let resp = ui.interact(area, egui::Id::new("preview"), egui::Sense::click_and_drag());
         let pointer = ctx.input(|i| i.pointer.hover_pos());
         // Ctrl+滚轮以鼠标为中心缩放
-        let (ctrl, scroll) = ctx.input(|i| (i.modifiers.ctrl, i.smooth_scroll_delta.y));
-        if ctrl && scroll != 0.0 {
+        // egui 把 Ctrl+滚轮转成 zoom_delta（smooth_scroll_delta 为0，旧版因此失效）
+        let (ctrl, scroll, zoom_delta) = ctx.input(|i| {
+            (i.modifiers.ctrl || i.modifiers.command, i.raw_scroll_delta.y, i.zoom_delta())
+        });
+        let scroll = if zoom_delta != 1.0 { (zoom_delta.ln()) * 500.0 } else { scroll };
+        if (ctrl || zoom_delta != 1.0) && scroll != 0.0 {
             if let Some(pos) = pointer {
                 if area.contains(pos) {
                     let before = to_norm(pos);
@@ -1785,8 +1926,19 @@ impl App {
             self.right_press_box = None;
             self.pan_drag = None;
         }
-        // 平移：中键拖 / Alt+左键拖 / 右键空白拖
-        if mid_down || alt {
+        // 平移：中键拖 / Alt+左键拖 / 空格+左键拖 / 右键空白拖；十字光标保持
+        let space_down = ctx.input(|i| i.key_down(egui::Key::Space));
+        if space_down {
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            if ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary)) {
+                if let (Some(prev), Some(pos)) = (self.pan_drag, pointer) {
+                    self.pan += (pos - prev) / l.scale();
+                }
+                self.pan_drag = pointer;
+            } else {
+                self.pan_drag = None;
+            }
+        } else if mid_down || alt {
             if resp.dragged() {
                 self.pan += resp.drag_delta() / l.scale();
             }
@@ -1798,14 +1950,18 @@ impl App {
                 }
             }
         }
-        // 左键：选框/拖框移动；空白拖框创建
-        if resp.drag_started_by(egui::PointerButton::Primary) && !alt {
-            if let Some(pos) = resp.interact_pointer_pos() {
+        // 左键：选框/拖框移动；空白拖框创建。
+        // 精准框选：用按下瞬间的 press_origin 作起点（drag_started 有阈值延迟，
+        // 起点会偏移，像 Windows 桌面框选一样按下点就是顶点）。
+        let primary_pressed = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+        let press_origin = ctx.input(|i| i.pointer.press_origin());
+        if primary_pressed && !alt && !ctx.input(|i| i.key_down(egui::Key::Space)) {
+            if let Some(pos) = press_origin.filter(|p| area.contains(*p)) {
                 if let Some(id) = hit_box(pos) {
                     self.selected = Some(id);
                     let b = boxes.iter().find(|b| b.id == id).unwrap();
                     let n = to_norm(pos);
-                    self.drag_box = Some((id, egui::vec2(n.x - b.rect.left(), n.y - b.rect.top()), false));
+                    self.drag_box = Some((id, egui::vec2(n.x - b.rect.left(), n.y - b.rect.top()), false, b.rect));
                 } else {
                     self.selected = None;
                     let n = to_norm(pos);
@@ -1814,13 +1970,14 @@ impl App {
                 }
             }
         }
-        if resp.dragged_by(egui::PointerButton::Primary) && !alt {
-            if let Some(pos) = resp.interact_pointer_pos() {
+        let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+        if primary_down && !alt && !ctx.input(|i| i.key_down(egui::Key::Space)) && (self.drag_box.is_some() || self.create_start.is_some()) {
+            if let Some(pos) = pointer {
                 let n = to_norm(pos);
-                if let Some((id, grab, recorded)) = self.drag_box {
+                if let Some((id, grab, recorded, start_rect)) = self.drag_box {
                     if !recorded {
                         self.push_undo();
-                        self.drag_box = Some((id, grab, true));
+                        self.drag_box = Some((id, grab, true, start_rect));
                     }
                     let frame = self.current_frame;
                     if let Some(b) = self.frames[frame].iter_mut().find(|b| b.id == id) {
@@ -1836,7 +1993,21 @@ impl App {
                 }
             }
         }
-        if resp.drag_stopped_by(egui::PointerButton::Primary) {
+        let primary_released = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+        if primary_released {
+            // 手动修正只记录待传播，点「开始修正」才对前后范围重新框选
+            if self.propagate_manual && self.recognized() {
+                if let Some((id, _, _, start_rect)) = self.drag_box {
+                    let frame = self.current_frame;
+                    if let Some(b) = self.frames[frame].iter().find(|b| b.id == id) {
+                        let delta = b.rect.min - start_rect.min;
+                        if delta.length() > 0.0005 {
+                            self.pending_manual = Some((frame, delta, b.rect.size()));
+                            self.status = "已修正本帧，选好前后范围后点「开始修正」。".to_string();
+                        }
+                    }
+                }
+            }
             if let (Some(a), Some(b)) = (self.create_start, self.create_current) {
                 let n = egui::Rect::from_min_max(
                     egui::pos2(a.x.min(b.x), a.y.min(b.y)),

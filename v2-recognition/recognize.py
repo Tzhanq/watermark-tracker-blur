@@ -331,7 +331,10 @@ def serve(models_dir):
         try:
             req = json.loads(line)
             rt0 = time.time()
-            frame = read_first_frame(req["input"])
+            frame = read_first_frame(req.get("crop") or req["input"])
+            if req.get("crop"):
+                # 已是框内小图，框坐标归零
+                req["box"] = [0, 0, frame.shape[1], frame.shape[0]]
             print(f"[serve] 读首帧 {time.time()-rt0:.2f}s shape={frame.shape}", file=sys.stderr, flush=True)
             txt, conf = ocr_crop_text(eng, frame, req["box"])
             print(f"[serve] 请求#{req.get('id')} 耗时 {time.time()-rt0:.2f}s text={txt!r}", file=sys.stderr, flush=True)
@@ -348,13 +351,14 @@ def serve(models_dir):
 class Recognizer:
     def __init__(self, target_text, first_box, first_frame_bgr,
                  models=None, use_v5=True, ocr_variants=("original", "clahe", "inverted"),
-                 det_limit=512, template_scales=(0.85, 1.0, 1.18), log=safe_print,
-                 technique="template", ocr_passes=0, spot_check_every=30):
+                 det_limit=256, template_scales=(0.85, 1.0, 1.18), log=safe_print,
+                 technique="template", ocr_passes=0, spot_check_every=30, max_boxes=1):
         assert technique in ("hybrid", "template", "ocr"), technique
-        assert ocr_passes in (0, 1, 3, 5), ocr_passes
+        assert ocr_passes in (0, 1, 2, 3, 4, 5), ocr_passes
         self.technique = technique
         self.ocr_passes = ocr_passes
         self.spot_check_every = max(0, int(spot_check_every))
+        self.max_boxes = max(1, min(5, int(max_boxes)))
         self.use_v5 = use_v5
         self.det_limit = det_limit
         self._models = {**DEFAULT_MODELS, **(models or {})}
@@ -388,7 +392,7 @@ class Recognizer:
                               np.full((64, 256, 3), 255, np.uint8), (10, 10, 200, 40))
             except Exception:
                 pass
-            if ocr_passes >= 5:
+            if ocr_passes >= 4:
                 eng5 = self._load_engine("ocr-v5")
                 if eng5 is not None:
                     try:
@@ -422,12 +426,10 @@ class Recognizer:
         passes = self.ocr_passes if passes is None else passes
         if passes == 0:
             return []
-        plan = [("ocr-v6", "original")]
-        if passes >= 3:
-            plan += [("ocr-v6", "clahe"), ("ocr-v6", "inverted")]
-        if passes >= 5:
-            plan += [("ocr-v5", "original"), ("ocr-v5", "clahe")]
-        return plan
+        plan = [("ocr-v6", "original"), ("ocr-v6", "clahe"),
+                ("ocr-v6", "inverted"), ("ocr-v5", "original"),
+                ("ocr-v5", "clahe")]
+        return plan[:passes]
 
     # ---------- 首帧模板 ----------
     def _build_templates(self, first_frame_bgr):
@@ -464,7 +466,20 @@ class Recognizer:
                     templates.append(dict(kind=kind, name=f"sub-{sname}",
                                           img=cell[sy:sy + sh, sx:sx + sw],
                                           off_x=cx + sx, off_y=sy, char_idx=i, thresh=0.65))
-        return templates
+        # 镜像/翻转模板：画面翻转、字镜像也能匹配（只灰度，控速度）。
+        # 镜像后模板在整串中的偏移左右互换，推算整串位置公式不变。
+        flipped = []
+        for t in templates:
+            if t["kind"] != "gray":
+                continue
+            tw = t["img"].shape[1]
+            flipped.append(dict(kind="gray", name=t["name"], img=cv2.flip(t["img"], 1),
+                                off_x=w - t["off_x"] - tw, off_y=t["off_y"],
+                                char_idx=t["char_idx"], thresh=t["thresh"], flip=True))
+            flipped.append(dict(kind="gray", name=t["name"], img=cv2.flip(t["img"], 0),
+                                off_x=t["off_x"], off_y=h - t["off_y"] - t["img"].shape[0],
+                                char_idx=t["char_idx"], thresh=t["thresh"], flip=True))
+        return templates + flipped
 
     # ---------- OCR 层 ----------
     def _ocr_candidates(self, frame_or_variants, passes=None, region=None):
@@ -479,7 +494,7 @@ class Recognizer:
             x2 = min(W, int(region[0] + region[2])); y2 = min(H, int(region[1] + region[3]))
             if x2 > x1 and y2 > y1:
                 base = base[y1:y2, x1:x2]; ox, oy = x1, y1
-        ds = min(1.0, 720.0 / max(base.shape[:2]))
+        ds = min(1.0, 384.0 / max(base.shape[:2]))
         if ds < 1.0:
             base = cv2.resize(base, None, fx=ds, fy=ds, interpolation=cv2.INTER_AREA)
         inv = 1.0 / ds
@@ -755,7 +770,18 @@ class Recognizer:
             kept = self.merge(cands)
         return kept
 
-    def _finish(self, kept):
+    def _finish(self, kept, frame_shape=None):
+        # 框大小以用户框选为准全局锁定：只算位置，不改大小
+        for c in kept:
+            c.w, c.h = self.fw, self.fh
+        if not kept:
+            # 每帧必须有框：无候选时用上一帧/首帧位置框住并报异常（疑似）
+            bx, by = (self.prev_box[0], self.prev_box[1]) if self.prev_box else (self.fx, self.fy)
+            pred = Candidate(float(bx), float(by), self.fw, self.fh, 0.30,
+                             "prev-predicted", "suspected", self.target,
+                             "未找到可信位置，按上一帧位置框住，请检查")
+            pred.sources = [pred.source]
+            kept = [pred]
         strong = [c for c in kept if c.score >= 0.85
                   and any(src.startswith("ocr-") for src in c.sources)]
         if strong:
@@ -802,6 +828,18 @@ class Recognizer:
                 if accept:
                     self.prev_box = (top.x, top.y, top.w, top.h)
                     self._reliable_box = self.prev_box
+        # 每帧最多框数：正常一框；多框只保留分数够像的额外位置
+        if len(kept) > 1:
+            kept = [kept[0]] + [c for c in kept[1:] if c.score >= 0.55]
+        kept = kept[:self.max_boxes]
+        # 低分/位置不可信报异常（橙色疑似），不冒充正常
+        for c in kept:
+            if c.score < 0.62:
+                c.status = "suspected"
+        if any(c.status == "normal" for c in kept):
+            status = "normal"
+        elif kept:
+            status = "suspected"
         return status, kept
 
     def recognize_frame(self, frame_bgr):
@@ -811,7 +849,14 @@ class Recognizer:
         if self.technique == "ocr":
             self.path_counts["ocr"] += 1
             self.last_path = "ocr"
-            kept = self.merge(self._ocr_candidates(frame_bgr))
+            # 纯OCR提速：上一帧附近区域检测（水印连续移动），找不到再全图
+            kept = []
+            if self.prev_box:
+                px, py, pw, ph = self.prev_box
+                region = (px - pw * 1.5, py - ph * 3, pw * 4, ph * 7)
+                kept = self.merge(self._ocr_candidates(frame_bgr, region=region))
+            if not kept or kept[0].score < 0.62:
+                kept = self.merge(kept + self._ocr_candidates(frame_bgr))
             status, kept = self._finish(kept)
         else:
             fast = self._fast_path(frame_bgr)
@@ -916,15 +961,17 @@ def main(argv=None):
     ap.add_argument("--models-dir", default=os.path.join(HERE, "models"))
     ap.add_argument("--no-v5", action="store_true", help="不用 PP-OCRv5_server 复核层")
     ap.add_argument("--ocr-variants", default="original,clahe,inverted")
-    ap.add_argument("--det-limit", type=int, default=512)
+    ap.add_argument("--det-limit", type=int, default=256)
     ap.add_argument("--max-frames", type=int, default=0)
     ap.add_argument("--stride", type=int, default=1)
     ap.add_argument("--first-frame-ocr", action="store_true", help="只识别首帧框内文字")
     ap.add_argument("--technique", choices=("hybrid", "template", "ocr"),
                     default="template", help="识别技术（默认纯模板，混合第二，纯OCR第三）")
-    ap.add_argument("--ocr-passes", type=int, choices=(0, 1, 3, 5), default=0,
-                    help="OCR遍数：1=v6原图 3=v6三增强 5=加v5两遍")
+    ap.add_argument("--ocr-passes", type=int, choices=(0, 1, 2, 3, 4, 5), default=0,
+                    help="OCR遍数1-5：1原图 2+CLAHE 3+反色 4+v5原图 5+v5增强")
     ap.add_argument("--serve", action="store_true", help="常驻预热服务（首帧读字）")
+    ap.add_argument("--max-boxes", type=int, choices=(1,2,3,4,5), default=1, help="每帧最多框数")
+    ap.add_argument("--pause-file", default="", help="存在时暂停识别")
     ap.add_argument("--spot-check-every", type=int, default=30,
                     help="混合模式OCR抽查间隔帧数，0=不抽查")
     args = ap.parse_args(argv)
@@ -958,14 +1005,25 @@ def main(argv=None):
                      ocr_variants=tuple(args.ocr_variants.split(",")),
                      det_limit=args.det_limit,
                      technique=args.technique, ocr_passes=args.ocr_passes,
-                     spot_check_every=args.spot_check_every)
+                     spot_check_every=args.spot_check_every, max_boxes=args.max_boxes)
     if not args.text:
         raise SystemExit("需要 --text 目标水印文字（或先用 --first-frame-ocr 识别）")
 
     results = []
     t0 = time.time()
     for idx, frame, fps in iter_frames(args.input, args.max_frames, args.stride):
-        status, cands = rec.recognize_frame(frame)
+        while args.pause_file and os.path.exists(args.pause_file):
+            time.sleep(0.05)
+        try:
+            status, cands = rec.recognize_frame(frame)
+        except Exception:
+            import traceback; traceback.print_exc()
+            safe_print(f"[警告] 第{idx}帧识别异常，按上一帧位置框住继续", flush=True)
+            bx, by = (rec.prev_box[0], rec.prev_box[1]) if rec.prev_box else (rec.fx, rec.fy)
+            c = Candidate(float(bx), float(by), rec.fw, rec.fh, 0.30,
+                          "prev-predicted", "suspected", rec.target, "本帧异常，请检查")
+            c.sources = [c.source]
+            status, cands = "suspected", [c]
         results.append({
             "frame": idx,
             "path": rec.last_path,
