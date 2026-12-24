@@ -2,6 +2,9 @@
 
 <p align="center"><a href="README.md">中文</a> &nbsp;|&nbsp; <b>English</b></p>
 
+> [!IMPORTANT]
+> **📌 Built for personal needs: this software is custom-built for one person's real use, chasing extreme recognition accuracy with no regard for size and no slimming down. It is large because it bundles several large models and a complete runtime — in exchange, you just unzip it and run it, with nothing else to download, install or configure.**
+
 <p align="center">📧 联系邮箱 / Contact: <a href="mailto:tzhanq@126.com">tzhanq@126.com</a></p>
 
 > [!WARNING]

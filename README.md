@@ -2,6 +2,9 @@
 
 <p align="center"><b>中文</b> &nbsp;|&nbsp; <a href="README.en.md">English</a></p>
 
+> [!IMPORTANT]
+> **📌 个人需求定制：本软件按个人实际需求定制开发，追求极致的识别准确率，不计体积、不做精简。软件体积较大，是因为内置了多个大模型和完整的运行环境；换来的是解压打开就能直接用，不用另外下载、安装或配置任何依赖环境。**
+
 <p align="center">📧 联系邮箱 / Contact: <a href="mailto:tzhanq@126.com">tzhanq@126.com</a></p>
 
 > [!WARNING]
