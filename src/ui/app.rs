@@ -449,6 +449,12 @@ impl App {
         else {
             return;
         };
+        self.load_video(path);
+    }
+
+    /// 选择/拖入共用加载（任意位置拖入、中文路径都走这里）。
+    fn load_video(&mut self, path: std::path::PathBuf) {
+        crate::log::log(&format!("加载视频: {}", path.display()));
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -487,9 +493,11 @@ impl App {
                 self.loaded_frame = None;
                 self.load_real_frame();
                 self.first_frame_hint = "在画面上拖框框住水印，松手自动识别文字".to_string();
+                crate::log::log(&format!("视频信息: {} fps={:.2} 时长={:.1}s 帧数={}", self.video_meta.clone(), self.fps, self.duration, self.total_frames));
                 self.status = "已导入视频：拖框框住完整水印，松手自动识别文字。".to_string();
             }
             Err(e) => {
+                crate::log::log(&format!("加载视频失败: {e}"));
                 self.video_meta = format!("{:.0}MB", size_mb);
                 self.status = e;
             }
@@ -603,6 +611,7 @@ impl App {
         self.texture = None;
         self.preview_rgb = None;
         self.loaded_frame = None;
+        crate::log::log("清除视频");
         self.status = "已清除视频，可重新选择或拖入。".to_string();
     }
 
@@ -641,6 +650,7 @@ impl App {
                 r.result = Some(result);
             }
         });
+        crate::log::log(&format!("开始识别: 技术={} OCR遍数={} 文字={:?} 锚框={:.0},{:.0},{:.0},{:.0} 总帧={}", ["template","hybrid","ocr"][self.technique_idx.min(2)], if self.technique_idx==0 {0} else {[1,3,5][self.passes_idx.min(2)]}, self.text.trim(), anchor.x, anchor.y, anchor.w, anchor.h, self.total_frames));
         self.phase = Phase::Recognizing;
         self.phase_started = Some(Instant::now());
         self.status = "识别中…逐帧全画面识别 0 帧".to_string();
@@ -661,6 +671,7 @@ impl App {
             match result {
                 Ok(res) => self.finish_recognition_result(res),
                 Err(e) => {
+                    crate::log::log(&format!("识别失败: {e}"));
                     self.phase = Phase::Idle;
                     self.phase_started = None;
                     self.status = e;
@@ -1194,6 +1205,20 @@ impl eframe::App for App {
         self.poll_export();
         self.poll_recognition();
         self.poll_first_frame_ocr();
+        // 拖放加载：任意位置拖入视频文件（此前完全没处理 dropped_files，拖入无效果）
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect()
+        });
+        if let Some(path) = dropped.into_iter().next() {
+            crate::log::log(&format!("拖入文件: {}", path.display()));
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if ["mp4", "mkv", "mov", "avi", "webm", "flv"].contains(&ext.as_str()) {
+                self.load_video(path);
+            } else {
+                self.status = format!("拖入的不是支持的视频格式（.{ext}），请拖入 mp4/mkv/mov 等视频。");
+                crate::log::log(&self.status.clone());
+            }
+        }
         self.tick_phases(ctx);
         let pal = palette(self.dark);
         let mut visuals = if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
@@ -1286,6 +1311,12 @@ impl eframe::App for App {
                 self.draw_left(ui, l, &pal);
                 self.draw_center(ui, l, &pal, ctx);
                 self.draw_right(ui, l, &pal);
+                // 拖文件悬停提示（任意位置）
+                if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
+                    painter.rect_filled(avail, 0.0, egui::Color32::from_black_alpha(120));
+                    painter.text(avail.center(), egui::Align2::CENTER_CENTER,
+                        "松手加载视频", l.f(32.0), egui::Color32::WHITE);
+                }
             });
     }
 }

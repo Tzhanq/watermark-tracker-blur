@@ -127,6 +127,8 @@ pub fn probe(ffmpeg: &Path, input: &Path) -> Result<VideoInfo, String> {
     let mut cmd = Command::new(ffmpeg);
     hide_window(&mut cmd);
     let output = cmd
+        .stdin(Stdio::null())
+        .arg("-nostdin")
         .arg("-hide_banner")
         .arg("-i")
         .arg(input)
@@ -288,12 +290,13 @@ pub fn extract_frame(
     let mut cmd = Command::new(ffmpeg);
     hide_window(&mut cmd);
     let mut child = cmd
-        .args(["-hide_banner", "-v", "error"])
+        .args(["-nostdin", "-hide_banner", "-v", "error"])
         .arg("-ss")
         .arg(format!("{time_sec:.3}"))
         .arg("-i")
         .arg(input)
         .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -329,12 +332,13 @@ impl Decoder {
         let mut cmd = Command::new(ffmpeg);
         hide_window(&mut cmd);
         let child = cmd
-            .args(["-hide_banner", "-v", "error"])
+            .args(["-nostdin", "-hide_banner", "-v", "error"])
             .arg("-i")
             .arg(input)
             .args([
                 "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
             ])
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

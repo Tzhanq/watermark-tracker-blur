@@ -12,7 +12,7 @@
 //! stdout 回调 progress(done,total)，GUI 在子线程跑、界面不假死。
 
 use crate::core::frame::Rect;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::io::Write;
@@ -42,6 +42,27 @@ pub struct RecognizerPaths {
     pub python: PathBuf,
     pub script: PathBuf,
     pub models_dir: Option<PathBuf>,
+}
+
+
+/// 逐行读子进程管道：按字节读 + UTF-8 有损解码。
+/// 不能用 BufRead::lines()：Windows 子进程若写出非 UTF-8 中文行，
+/// lines() 报错、读线程退出、管道读端关闭，子进程再 print 就
+/// OSError [Errno 22] Invalid argument（Windows 破裂管道）。
+fn spawn_line_reader<R: Read + Send + 'static>(reader: R, tx: std::sync::mpsc::Sender<String>) {
+    std::thread::spawn(move || {
+        let mut br = BufReader::new(reader);
+        loop {
+            let mut buf = Vec::new();
+            match br.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+                    if tx.send(line).is_err() { break; }
+                }
+            }
+        }
+    });
 }
 
 fn exe_dir() -> Option<PathBuf> {
@@ -133,6 +154,7 @@ pub fn find_recognizer() -> Result<RecognizerPaths, String> {
         .filter(|d| d.exists())
         .or_else(|| bases.iter().find_map(|b| search_up(b, "recognition/models")));
 
+    crate::log::log(&format!("识别路径解析: python={} script={} models={:?}", python.display(), script.display(), models_dir));
     Ok(RecognizerPaths { python, script, models_dir })
 }
 
@@ -146,7 +168,10 @@ struct OcrServer {
 static OCR_SERVER: OnceLock<Mutex<Option<OcrServer>>> = OnceLock::new();
 
 fn spawn_ocr_server() -> Result<OcrServer, String> {
+    let t0 = std::time::Instant::now();
+    crate::log::log("OCR预热开始");
     let paths = find_recognizer()?;
+    crate::log::log(&format!("OCR运行时: python={} script={} models={:?}", paths.python.display(), paths.script.display(), paths.models_dir));
     let mut cmd = Command::new(&paths.python);
     cmd.env_remove("PYTHONHOME").env_remove("PYTHONPATH");
     hide_window(&mut cmd);
@@ -156,27 +181,33 @@ fn spawn_ocr_server() -> Result<OcrServer, String> {
     if let Some(m) = &paths.models_dir {
         cmd.arg("--models-dir").arg(m);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("启动OCR预热服务失败：{e}"))?;
+    let mut child = cmd.spawn().map_err(|e| { crate::log::log(&format!("OCR服务spawn失败: {e}")); format!("启动OCR预热服务失败：{e}") })?;
+    crate::log::log(&format!("OCR服务已spawn pid={} cwd={:?}", child.id(), std::env::current_dir().ok()));
     let stdin = child.stdin.take().ok_or("OCR服务无stdin")?;
     let stdout = child.stdout.take().ok_or("OCR服务无stdout")?;
     let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            match line {
-                Ok(l) => { if tx.send(l).is_err() { break; } }
-                Err(_) => break,
-            }
-        }
-    });
+    spawn_line_reader(stdout, tx);
     if let Some(stderr) = child.stderr.take() {
+        // 预热服务 stderr 进日志（此前丢弃，卡死无从查）
+        let (etx, erx) = channel::<String>();
+        spawn_line_reader(stderr, etx);
         std::thread::spawn(move || {
-            for _ in BufReader::new(stderr).lines() {}
+            while let Ok(l) = erx.recv() {
+                if !l.trim().is_empty() { crate::log::log(&format!("OCR服务stderr: {l}")); }
+            }
         });
     }
     match rx.recv_timeout(Duration::from_secs(60)) {
-        Ok(l) if l.trim() == "READY" => Ok(OcrServer { child, stdin, rx }),
-        Ok(l) => Err(format!("OCR预热服务异常：{l}")),
+        Ok(l) if l.trim() == "READY" => {
+            crate::log::log(&format!("OCR预热就绪 耗时={:.2}s", t0.elapsed().as_secs_f64()));
+            Ok(OcrServer { child, stdin, rx })
+        }
+        Ok(l) => {
+            crate::log::log(&format!("OCR预热异常({:.2}s): {l}", t0.elapsed().as_secs_f64()));
+            Err(format!("OCR预热服务异常：{l}"))
+        }
         Err(e) => {
+            crate::log::log(&format!("OCR预热超时60秒: {e}"));
             let _ = child.kill();
             Err(format!("OCR预热超时（60秒）：{e}"))
         }
@@ -205,18 +236,25 @@ fn box_arg(b: Rect) -> String {
 
 /// 首帧 OCR：走常驻预热服务，框选松手≤0.5秒出字；超时杀服务并报真实原因。
 pub fn first_frame_ocr(input: &Path, first_box: Rect) -> Result<(String, f32), String> {
+    use std::sync::atomic::AtomicU64;
+    static REQ_ID: AtomicU64 = AtomicU64::new(1);
+    let id = REQ_ID.fetch_add(1, Ordering::Relaxed);
+    let t0 = std::time::Instant::now();
+    crate::log::log(&format!("首帧OCR请求#{id}: {} 框={:.0},{:.0},{:.0},{:.0}", input.display(), first_box.x, first_box.y, first_box.w, first_box.h));
     let cell = OCR_SERVER.get_or_init(|| Mutex::new(None));
     let mut guard = cell.lock().map_err(|_| "OCR服务锁损坏".to_string())?;
     if guard.is_none() {
+        crate::log::log("首帧OCR: 预热服务未就绪，同步启动");
         *guard = Some(spawn_ocr_server()?);
     }
     let req = format!(
-        "{{\"input\":\"{}\",\"box\":[{:.1},{:.1},{:.1},{:.1}]}}",
+        "{{\"id\":{id},\"input\":\"{}\",\"box\":[{:.1},{:.1},{:.1},{:.1}]}}",
         json_escape(&input.to_string_lossy()),
         first_box.x, first_box.y, first_box.w, first_box.h
     );
     let server = guard.as_mut().unwrap();
     if writeln!(server.stdin, "{req}").and_then(|_| server.stdin.flush()).is_err() {
+        crate::log::log("首帧OCR: 服务写入失败，重启服务重试");
         let mut dead = guard.take().unwrap();
         let _ = dead.child.kill();
         *guard = Some(spawn_ocr_server()?);
@@ -224,21 +262,29 @@ pub fn first_frame_ocr(input: &Path, first_box: Rect) -> Result<(String, f32), S
         writeln!(server.stdin, "{req}").and_then(|_| server.stdin.flush())
             .map_err(|e| format!("OCR服务写入失败：{e}"))?;
     }
-    let server = guard.as_mut().unwrap();
-    match server.rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(line) => {
-            if let Some(err) = json_string(&line, "error") {
-                return Err(format!("首帧识别失败：{err}"));
+    // 冷启动/解码慢时不5秒杀服务（杀了下次更冷）；等30秒，序号对齐丢弃过期响应
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let server = guard.as_mut().unwrap();
+        let remain = deadline.saturating_duration_since(std::time::Instant::now());
+        match server.rx.recv_timeout(remain) {
+            Ok(line) => {
+                if json_number(&line, "id").map(|v| v as u64) != Some(id) {
+                    crate::log::log(&format!("首帧OCR: 丢弃过期响应 {line}"));
+                    continue;
+                }
+                crate::log::log(&format!("首帧OCR响应#{id} 耗时={:.2}s: {line}", t0.elapsed().as_secs_f64()));
+                if let Some(err) = json_string(&line, "error") {
+                    return Err(format!("首帧识别失败：{err}"));
+                }
+                let text = json_string(&line, "first_frame_text").unwrap_or_default();
+                let score = json_number(&line, "score").unwrap_or(0.0) as f32;
+                return Ok((text, score));
             }
-            let text = json_string(&line, "first_frame_text").unwrap_or_default();
-            let score = json_number(&line, "score").unwrap_or(0.0) as f32;
-            Ok((text, score))
-        }
-        Err(_) => {
-            let mut dead = guard.take().unwrap();
-            let _ = dead.child.kill();
-            let _ = dead.child.wait();
-            Err("首帧识别超时（5秒），已终止识别进程，请重试或手动填写文字。".to_string())
+            Err(_) => {
+                crate::log::log(&format!("首帧OCR#{id} 超时30秒（服务保留不杀）"));
+                return Err("首帧识别超时（30秒），请手动填写文字；日志已记录。".to_string());
+            }
         }
     }
 }
@@ -268,6 +314,7 @@ pub fn recognize_video_with_options(
     cancel: &AtomicBool,
 ) -> Result<RecognitionResult, String> {
     let paths = find_recognizer()?;
+    crate::log::log(&format!("识别子进程: python={} script={} input={} text={text:?} technique={technique} passes={ocr_passes}", paths.python.display(), paths.script.display(), input.display()));
     let out_path = std::env::temp_dir().join(format!(
         "watermark-recognize-{}-{}.json",
         std::process::id(),
@@ -286,32 +333,22 @@ pub fn recognize_video_with_options(
         .arg("--out").arg(&out_path)
         .arg("--technique").arg(technique)
         .arg("--ocr-passes").arg(ocr_passes.to_string())
+        // GUI 无控制台，继承的 stdin 是无效句柄，子进程碰它会 Errno22；明确给空 stdin
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(m) = &paths.models_dir {
         cmd.arg("--models-dir").arg(m);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("启动识别子进程失败：{e}"))?;
+    let mut child = cmd.spawn().map_err(|e| { crate::log::log(&format!("识别子进程spawn失败: {e}")); format!("启动识别子进程失败：{e}") })?;
+    crate::log::log(&format!("识别子进程已spawn pid={} out={} cwd={:?}", child.id(), out_path.display(), std::env::current_dir().ok()));
     let stdout = child.stdout.take().expect("stdout piped");
     let (tx, rx) = channel::<String>();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            match line {
-                Ok(l) => { if tx.send(l).is_err() { break; } }
-                Err(_) => break,
-            }
-        }
-    });
+    spawn_line_reader(stdout, tx);
     // stderr 必须持续排空：管道写满会让子进程永久阻塞（卡死+发热根源之一）
     let (etx, erx) = channel::<String>();
     if let Some(stderr) = child.stderr.take() {
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines() {
-                if let Ok(l) = line {
-                    let _ = etx.send(l);
-                }
-            }
-        });
+        spawn_line_reader(stderr, etx);
     }
     let mut done = 0usize;
     let mut cancelled = false;
@@ -337,6 +374,7 @@ pub fn recognize_video_with_options(
         }
     }
     let status = child.wait().map_err(|e| format!("等待识别子进程失败：{e}"))?;
+    crate::log::log(&format!("识别子进程退出 status={status} 已读进度行={done}"));
     if cancelled {
         // 保留已识别帧：脚本每10帧增量写结果，读部分结果补齐未识别帧
         if let Ok(json) = std::fs::read_to_string(&out_path) {

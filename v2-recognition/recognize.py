@@ -20,9 +20,13 @@ import threading
 import time
 from dataclasses import dataclass, field, asdict
 
+# 与 Rust 父进程的管道协议固定 UTF-8：Windows 默认控制台编码(cp936/cp1252)
+# 写出的中文行不是 UTF-8，父进程按 UTF-8 逐行读会报错断开读端，
+# 子进程再 print 就 OSError [Errno 22] Invalid argument（Windows 破裂管道）。
+# 这是内部管道协议编码，不是强制控制台/文件编码。
 for _stream in (sys.stdout, sys.stderr):
     try:
-        _stream.reconfigure(errors="replace")
+        _stream.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
 
@@ -31,6 +35,33 @@ import numpy as np
 cv2.setNumThreads(max(1, min(4, os.cpu_count() or 1)))
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def win_short_path(path):
+    """Windows 下 OpenCV/ONNX Runtime 走 ANSI 路径 API，中文路径会打开失败
+    (Invalid argument)。转 8.3 短路径(纯 ASCII)再交给它们；非 Windows 原样。"""
+    if os.name != "nt" or not path or all(ord(c) < 128 for c in str(path)):
+        return path
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, len(buf))
+        if n and n < len(buf):
+            return buf.value
+    except Exception:
+        pass
+    return path
+
+
+def imread_unicode(path):
+    """cv2.imread 在 Windows 打不开中文路径图片；读字节再解码，整类绕开。"""
+    try:
+        data = np.fromfile(path, dtype=np.uint8)
+    except Exception:
+        return None
+    if data.size == 0:
+        return None
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
 DEFAULT_MODELS = {
     "v6_det": os.path.join(HERE, "models", "PP-OCRv6_det_medium.onnx"),
     "v6_rec": os.path.join(HERE, "models", "PP-OCRv6_rec_medium.onnx"),
@@ -172,7 +203,7 @@ def text_match_hypotheses(ocr_text, target):
 
 def load_rec_engine(models_dir):
     """首帧读字专用：只加载识别模型，不加载检测模型，冷启动快一个量级。"""
-    rec = os.path.join(models_dir, "PP-OCRv6_rec_medium.onnx")
+    rec = win_short_path(os.path.join(models_dir, "PP-OCRv6_rec_medium.onnx"))
     if not os.path.exists(rec):
         raise RuntimeError(f"识别模型缺失: {rec}")
     from rapidocr import RapidOCR
@@ -253,11 +284,11 @@ def ocr_crop_text(eng, frame_bgr, box):
 
 def read_first_frame(path):
     if path.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")):
-        img = cv2.imread(path)
+        img = imread_unicode(path)
         if img is None:
             raise RuntimeError(f"打不开图片: {path}")
         return img
-    cap = cv2.VideoCapture(path)
+    cap = cv2.VideoCapture(win_short_path(path))
     try:
         ok, frame = cap.read()
     finally:
@@ -267,16 +298,28 @@ def read_first_frame(path):
     return frame
 
 
+def safe_print(*a, **kw):
+    """父进程读端关闭时 print 在 Windows 抛 OSError Errno22，吞掉不崩。"""
+    try:
+        print(*a, **kw)
+    except OSError:
+        pass
+
+
 def serve(models_dir):
     """常驻预热服务：启动加载+热身后打印 READY，stdin 每行一个 JSON 请求。"""
+    t0 = time.time()
+    print(f"[serve] 加载识别模型 models_dir={models_dir}", file=sys.stderr, flush=True)
     eng = load_rec_engine(models_dir)
+    print(f"[serve] 模型加载 {time.time()-t0:.2f}s", file=sys.stderr, flush=True)
     dummy = np.full((48, 192, 3), 255, np.uint8)
     cv2.putText(dummy, "test", (10, 34), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 2)
     try:
         eng(dummy, use_det=False, use_cls=False, use_rec=True)
     except Exception:
         pass
-    print("READY", flush=True)
+    print(f"[serve] 热身完成总耗时 {time.time()-t0:.2f}s", file=sys.stderr, flush=True)
+    safe_print("READY", flush=True)
     try:
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
@@ -287,12 +330,17 @@ def serve(models_dir):
             continue
         try:
             req = json.loads(line)
+            rt0 = time.time()
             frame = read_first_frame(req["input"])
+            print(f"[serve] 读首帧 {time.time()-rt0:.2f}s shape={frame.shape}", file=sys.stderr, flush=True)
             txt, conf = ocr_crop_text(eng, frame, req["box"])
-            print(json.dumps({"first_frame_text": txt, "score": conf},
+            print(f"[serve] 请求#{req.get('id')} 耗时 {time.time()-rt0:.2f}s text={txt!r}", file=sys.stderr, flush=True)
+            safe_print(json.dumps({"id": req.get("id"), "first_frame_text": txt, "score": conf},
                              ensure_ascii=False), flush=True)
         except Exception as e:
-            print(json.dumps({"error": f"{type(e).__name__}: {e}"},
+            import traceback; traceback.print_exc()
+            safe_print(json.dumps({"id": req.get("id") if 'req' in dir() else None,
+                                   "error": f"{type(e).__name__}: {e}"},
                              ensure_ascii=False), flush=True)
     return 0
 
@@ -300,7 +348,7 @@ def serve(models_dir):
 class Recognizer:
     def __init__(self, target_text, first_box, first_frame_bgr,
                  models=None, use_v5=True, ocr_variants=("original", "clahe", "inverted"),
-                 det_limit=512, template_scales=(0.85, 1.0, 1.18), log=print,
+                 det_limit=512, template_scales=(0.85, 1.0, 1.18), log=safe_print,
                  technique="template", ocr_passes=0, spot_check_every=30):
         assert technique in ("hybrid", "template", "ocr"), technique
         assert ocr_passes in (0, 1, 3, 5), ocr_passes
@@ -354,7 +402,8 @@ class Recognizer:
         if name == "ocr-v5" and not self.use_v5:
             return None
         det_key, rec_key = ("v6_det", "v6_rec") if name == "ocr-v6" else ("v5_det", "v5_rec")
-        det, rec = self._models.get(det_key), self._models.get(rec_key)
+        det, rec = (win_short_path(self._models.get(det_key)),
+                    win_short_path(self._models.get(rec_key)))
         if not (det and rec and os.path.exists(det) and os.path.exists(rec)):
             self.log(f"[模型] {name} 模型文件缺失，跳过该层: {det}, {rec}")
             return None
@@ -831,16 +880,16 @@ def iter_frames(input_path, max_frames=0, stride=1):
                 break
             if i % stride:
                 continue
-            img = cv2.imread(os.path.join(input_path, f))
+            img = imread_unicode(os.path.join(input_path, f))
             if img is not None:
                 yield i, img, 0.0
         return
     if input_path.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")):
-        img = cv2.imread(input_path)
+        img = imread_unicode(input_path)
         if img is not None:
             yield 0, img, 0.0
         return
-    cap = cv2.VideoCapture(input_path)
+    cap = cv2.VideoCapture(win_short_path(input_path))
     if not cap.isOpened():
         raise SystemExit(f"打不开输入: {input_path}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
@@ -893,7 +942,7 @@ def main(argv=None):
     frames = list(iter_frames(args.input, max_frames=1))
     if not frames:
         raise SystemExit("输入里没有可读的帧")
-    first = cv2.imread(args.first_frame) if args.first_frame else frames[0][1]
+    first = imread_unicode(args.first_frame) if args.first_frame else frames[0][1]
 
     if args.first_frame_ocr:
         eng = load_rec_engine(args.models_dir)
@@ -902,7 +951,7 @@ def main(argv=None):
         if args.out:
             with open(args.out, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False)
-        print(json.dumps(payload, ensure_ascii=False))
+        safe_print(json.dumps(payload, ensure_ascii=False))
         return 0
     rec = Recognizer(args.text or "?", box, first, models=models,
                      use_v5=not args.no_v5,
@@ -929,7 +978,7 @@ def main(argv=None):
                             "score": round(float(c.score), 4)}
                            for c in cands],
         })
-        print(f"帧 {idx}: {status} 候选 {len(cands)} "
+        safe_print(f"帧 {idx}: {status} 候选 {len(cands)} "
               f"最高分 {cands[0].score if cands else 0}", flush=True)
         if args.out and len(results) % 10 == 0:
             _write_results(args, box, results, rec, t0)
@@ -939,8 +988,8 @@ def main(argv=None):
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
             json.dump(out, f, ensure_ascii=False, indent=1)
-        print(f"已写 {args.out}")
-    print(json.dumps(summary, ensure_ascii=False))
+        safe_print(f"已写 {args.out}")
+    safe_print(json.dumps(summary, ensure_ascii=False))
     return 0
 
 
