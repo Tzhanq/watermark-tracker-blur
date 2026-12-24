@@ -356,3 +356,126 @@ pub fn default_output_path(input: &Path) -> PathBuf {
     }
     candidate
 }
+
+// ---------- v2 导出：逐帧多框（用户删改后的最终框） ----------
+
+#[derive(Clone, Debug)]
+pub struct ExportOptions {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    /// 逐帧最终框（像素坐标），下标=帧号；超出长度的帧无框
+    pub frame_boxes: Vec<Vec<Rect>>,
+    pub padding: f32,
+    pub blur_radius: u32,
+    pub feather: f32,
+    pub corner: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportReport {
+    pub info: VideoInfo,
+    pub total_frames: u64,
+    pub blurred_frames: u64,
+    pub output: PathBuf,
+    /// 实际使用的目标码率；None=探不到源码率退回 CRF18
+    pub target_bitrate_bps: Option<u64>,
+}
+
+fn validate_io(input: &Path, output: &Path) -> Result<(), String> {
+    if !input.exists() {
+        return Err(format!("输入文件不存在：{}", input.display()));
+    }
+    let same_file = match (input.canonicalize(), output.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => input == output,
+    };
+    if same_file {
+        return Err("输出文件不能和输入文件相同（不覆盖原文件）".to_string());
+    }
+    if output.exists() {
+        return Err(format!("输出文件已存在，不覆盖：{}，请换一个输出路径", output.display()));
+    }
+    let ext_ok = output
+        .extension()
+        .map(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "mp4" | "mkv" | "mov"))
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err("输出文件请用 .mp4 / .mkv / .mov 后缀".to_string());
+    }
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            return Err(format!("输出目录不存在：{}", parent.display()));
+        }
+    }
+    Ok(())
+}
+
+/// v2 导出：原分辨率/原帧率，边距/强度/羽化/圆角真实生效，
+/// 动态 VBR 对齐源平均码率（探不到退回 CRF18），音频兼容复制/不兼容转 AAC。
+pub fn export_with_boxes(
+    opts: &ExportOptions,
+    progress: &dyn Fn(u64, u64),
+    cancel: &AtomicBool,
+) -> Result<ExportReport, ProcessError> {
+    let err = |m: String| ProcessError::Message(m);
+    validate_io(&opts.input, &opts.output).map_err(err)?;
+    let ffmpeg = find_ffmpeg().map_err(err)?;
+    let info = probe(&ffmpeg, &opts.input).map_err(err)?;
+    let target = info.video_bitrate_bps;
+    let mut decoder = Decoder::spawn(&ffmpeg, &opts.input, &info).map_err(err)?;
+    let mut encoder =
+        Encoder::spawn_vbr(&ffmpeg, &opts.input, &opts.output, &info, target).map_err(err)?;
+    let estimated = info.estimated_frames().max(1);
+    let mut frame_index: u64 = 0;
+    let mut blurred_frames: u64 = 0;
+    let mut cancelled = false;
+    while let Some(mut frame) = decoder.next_frame() {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        if let Some(boxes) = opts.frame_boxes.get(frame_index as usize) {
+            if !boxes.is_empty() {
+                crate::core::blur::blur_rects_styled(
+                    &mut frame,
+                    boxes,
+                    opts.padding,
+                    opts.blur_radius,
+                    opts.feather,
+                    opts.corner,
+                );
+                blurred_frames += 1;
+            }
+        }
+        if let Err(e) = encoder.write_frame(&frame) {
+            decoder.kill();
+            encoder.kill();
+            let _ = std::fs::remove_file(&opts.output);
+            return Err(err(e));
+        }
+        frame_index += 1;
+        progress(frame_index, estimated);
+    }
+    if cancelled {
+        decoder.kill();
+        encoder.kill();
+        let _ = std::fs::remove_file(&opts.output);
+        return Err(ProcessError::Cancelled);
+    }
+    decoder.finish();
+    if let Err(e) = encoder.finish() {
+        let _ = std::fs::remove_file(&opts.output);
+        return Err(err(e));
+    }
+    if frame_index == 0 {
+        let _ = std::fs::remove_file(&opts.output);
+        return Err(err("没有解码到任何画面帧，文件可能已损坏".to_string()));
+    }
+    Ok(ExportReport {
+        info,
+        total_frames: frame_index,
+        blurred_frames,
+        output: opts.output.clone(),
+        target_bitrate_bps: target,
+    })
+}

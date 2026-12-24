@@ -50,6 +50,8 @@ pub struct VideoInfo {
     pub has_audio: bool,
     pub audio_codec: Option<String>,
     pub video_codec: String,
+    /// 源视频流平均码率（bit/s）；探不到为 None，导出退回 CRF18。
+    pub video_bitrate_bps: Option<u64>,
 }
 
 impl VideoInfo {
@@ -83,6 +85,8 @@ fn parse_probe(text: &str) -> Option<VideoInfo> {
     let mut has_audio = false;
     let mut audio_codec: Option<String> = None;
     let mut video: Option<(u32, u32, f64, String, String)> = None;
+    let mut overall_bitrate: Option<u64> = None;
+    let mut stream_bitrate: Option<u64> = None;
     for line in text.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("Duration:") {
@@ -94,6 +98,11 @@ fn parse_probe(text: &str) -> Option<VideoInfo> {
                 let m: f64 = parts[1].parse().ok()?;
                 let s: f64 = parts[2].parse().ok()?;
                 duration_sec = h * 3600.0 + m * 60.0 + s;
+            }
+        }
+        if line.starts_with("Duration:") {
+            if let Some(pos) = line.find("bitrate:") {
+                overall_bitrate = parse_kbps(&line[pos + 8..]);
             }
         }
         if line.contains("Stream") && line.contains("Audio:") {
@@ -152,6 +161,12 @@ fn parse_probe(text: &str) -> Option<VideoInfo> {
                     }
                 }
             }
+            // 视频流码率 token 形如 "2500 kb/s"
+            for token in after.split(',') {
+                if let Some(v) = parse_kbps(token) {
+                    stream_bitrate = Some(v);
+                }
+            }
             let (w, h) = wh?;
             let fps = fps.unwrap_or(25.0);
             let fps_str = if (fps.fract()).abs() < 0.001 {
@@ -172,7 +187,34 @@ fn parse_probe(text: &str) -> Option<VideoInfo> {
         has_audio,
         audio_codec,
         video_codec,
+        // 优先视频流码率；只有总码率时扣掉音频估算不准，直接用总码率的 92% 近似
+        video_bitrate_bps: stream_bitrate
+            .or_else(|| overall_bitrate.map(|b| (b as f64 * 0.92) as u64))
+            .filter(|b| *b >= 10_000),
     })
+}
+
+/// 解析 "2500 kb/s" / "2.5 Mb/s" 为 bit/s。
+fn parse_kbps(text: &str) -> Option<u64> {
+    let text = text.trim();
+    for (unit, mul) in [("kb/s", 1_000f64), ("Mb/s", 1_000_000f64), ("b/s", 1f64)] {
+        if let Some(pos) = text.find(unit) {
+            let num: String = text[..pos].trim_end()
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if let Ok(v) = num.parse::<f64>() {
+                if v > 0.0 {
+                    return Some((v * mul) as u64);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// 抽取某一时刻的帧（GUI 预览/框选、初始模板）。
@@ -282,6 +324,18 @@ impl Encoder {
         output: &Path,
         info: &VideoInfo,
     ) -> Result<Self, String> {
+        Self::spawn_vbr(ffmpeg, input, output, info, info.video_bitrate_bps)
+    }
+
+    /// 动态码率 VBR：目标=源平均码率，允许浮动，上限 1.5 倍、缓冲 2 倍；
+    /// 不是固定 CBR。target_bps 为 None 时退回 CRF18。
+    pub fn spawn_vbr(
+        ffmpeg: &Path,
+        input: &Path,
+        output: &Path,
+        info: &VideoInfo,
+        target_bps: Option<u64>,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-hide_banner", "-v", "error", "-y"])
             .args(["-f", "rawvideo", "-pix_fmt", "rgb24"])
@@ -322,13 +376,21 @@ impl Encoder {
             .arg(format!(
                 "scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format={pix_fmt}"
             ))
-            .args([
-                "-c:v",
-                "libx264",
-                "-crf",
-                "18",
-                "-preset",
-                "medium",
+            .args(["-c:v", "libx264", "-preset", "medium"]);
+        match target_bps {
+            Some(bps) if bps >= 10_000 => {
+                cmd.arg("-b:v")
+                    .arg(bps.to_string())
+                    .arg("-maxrate")
+                    .arg(((bps as f64 * 1.5) as u64).to_string())
+                    .arg("-bufsize")
+                    .arg((bps * 2).to_string());
+            }
+            _ => {
+                cmd.args(["-crf", "18"]);
+            }
+        }
+        cmd.args([
                 "-colorspace",
                 "bt709",
                 "-color_primaries",
@@ -387,5 +449,19 @@ impl Encoder {
     pub fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod bitrate_tests {
+    use super::*;
+
+    #[test]
+    fn parse_stream_bitrate() {
+        let text = "Duration: 00:00:01.00, start: 0.000000, bitrate: 612 kb/s\n  Stream #0:0: Video: h264 (High), yuv420p, 640x360, 1247 kb/s, 10 fps, 10 tbr\n  Stream #0:1: Audio: aac, 44100 Hz, mono, 96 kb/s";
+        let info = parse_probe(text).unwrap();
+        assert_eq!(info.video_bitrate_bps, Some(1_247_000));
+        assert_eq!(parse_kbps("2.5 Mb/s"), Some(2_500_000));
+        assert_eq!(parse_kbps("N/A"), None);
     }
 }

@@ -113,3 +113,113 @@ mod tests {
         blur_rect(&mut f, Rect::new(500.0, 500.0, 40.0, 40.0), 4);
     }
 }
+
+/// 圆角矩形有符号距离：负=框内，正=框外，单位像素。
+fn rounded_rect_sdf(px: f32, py: f32, rect: Rect, corner: f32) -> f32 {
+    let (cx, cy) = rect.center();
+    let hx = (rect.w / 2.0).max(0.0);
+    let hy = (rect.h / 2.0).max(0.0);
+    let r = corner.clamp(0.0, hx.min(hy));
+    let qx = (px - cx).abs() - (hx - r);
+    let qy = (py - cy).abs() - (hy - r);
+    let ax = qx.max(0.0);
+    let ay = qy.max(0.0);
+    (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+/// 带羽化+圆角的区域模糊：alpha 由圆角矩形 SDF 决定，
+/// 羽化带以框边为中心向内/外各 feather/2 平滑过渡（feather=0 为硬边，
+/// 此时圆角外像素完全不动）。padding 由调用方先 expand。
+pub fn blur_rect_styled(frame: &mut RgbFrame, rect: Rect, radius: u32, feather: f32, corner: f32) {
+    if feather <= 0.5 && corner <= 0.5 {
+        blur_rect(frame, rect, radius);
+        return;
+    }
+    // 模糊源：先在整帧副本上算模糊值（只算需要的带邻域区域）
+    let grow = feather.max(0.0) / 2.0 + 1.0;
+    let area = rect.expand(grow);
+    let Some((x0, y0, x1, y1)) = area.intersect_frame(frame.width, frame.height) else {
+        return;
+    };
+    let orig = frame.data.clone();
+    // 在临时帧上对 area 做普通模糊，取模糊像素
+    let mut blurred = RgbFrame { width: frame.width, height: frame.height, data: orig.clone() };
+    blur_rect(&mut blurred, area, radius);
+    let half = (feather.max(0.0) / 2.0).max(0.5);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let d = rounded_rect_sdf(x as f32 + 0.5, y as f32 + 0.5, rect, corner);
+            // d<=-half 全模糊，d>=half 不动，中间 smoothstep
+            let t = ((half - d) / (2.0 * half)).clamp(0.0, 1.0);
+            let alpha = t * t * (3.0 - 2.0 * t);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let i = ((y as usize * frame.width as usize) + x as usize) * 3;
+            for c in 0..3 {
+                let o = orig[i + c] as f32;
+                let b = blurred.data[i + c] as f32;
+                frame.data[i + c] = (o + (b - o) * alpha).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// 一组框按样式模糊（边距/强度/羽化/圆角）。
+pub fn blur_rects_styled(
+    frame: &mut RgbFrame,
+    rects: &[Rect],
+    padding: f32,
+    radius: u32,
+    feather: f32,
+    corner: f32,
+) {
+    for r in rects {
+        blur_rect_styled(frame, r.expand(padding), radius, feather, corner);
+    }
+}
+
+#[cfg(test)]
+mod styled_tests {
+    use super::*;
+
+    fn checker() -> RgbFrame {
+        let mut f = RgbFrame::new(120, 120);
+        for y in 0..120usize {
+            for x in 0..120usize {
+                let v = if (x / 4 + y / 4) % 2 == 0 { 0 } else { 255 };
+                let i = (y * 120 + x) * 3;
+                f.data[i] = v;
+                f.data[i + 1] = v;
+                f.data[i + 2] = v;
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn corner_keeps_corner_pixels() {
+        let mut f = checker();
+        let before = f.data.clone();
+        // 大圆角：框角像素不应被模糊改动，框中心应被抹平
+        blur_rect_styled(&mut f, Rect::new(20.0, 20.0, 80.0, 80.0), 6, 0.0, 40.0);
+        assert_eq!(f.data[(22 * 120 + 22) * 3], before[(22 * 120 + 22) * 3]);
+        let center = f.data[(60 * 120 + 60) * 3];
+        assert!(center > 60 && center < 195, "center={center}");
+    }
+
+    #[test]
+    fn feather_smooths_edge() {
+        let mut hard = checker();
+        blur_rect_styled(&mut hard, Rect::new(20.0, 20.0, 80.0, 80.0), 6, 0.0, 0.0);
+        let mut soft = checker();
+        let orig = soft.data.clone();
+        blur_rect_styled(&mut soft, Rect::new(20.0, 20.0, 80.0, 80.0), 6, 20.0, 0.0);
+        // 羽化时框边外侧像素被部分混合（与原图不同），硬边时完全不动
+        let i = (60 * 120 + 16) * 3;
+        assert_eq!(hard.data[i], orig[i]);
+        assert_ne!(soft.data[i], orig[i]);
+        // 远处像素不动
+        assert_eq!(soft.data[(5 * 120 + 5) * 3], orig[(5 * 120 + 5) * 3]);
+    }
+}

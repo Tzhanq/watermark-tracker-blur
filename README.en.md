@@ -8,7 +8,7 @@
 > **📌 Built for personal needs: this software is custom-built for one person's real use, chasing extreme recognition accuracy with no regard for size and no slimming down. It is large because it bundles several large models and a complete runtime — in exchange, you just unzip it and run it, with nothing else to download, install or configure.**
 
 > [!WARNING]
-> **⚠ Note:** Currently provided as a Windows 64-bit portable package v1.0.0 (unzip and run, no install); other platforms are untested. v1 has a known recognition-accuracy problem on real videos (it can lock onto the wrong place for seconds); v2 is being rebuilt around the recognition design below. Check v1 output frame by frame.
+> **⚠ Note:** Currently provided as a Windows 64-bit portable package v2.0.0 (unzip and run, no install); other platforms are untested. v1 has a known recognition-accuracy problem on real videos (it can lock onto the wrong place for seconds); v2 is released (see Download) with the recognition design below; still check the anomaly list frame by frame.
 
 > [!WARNING]
 > **ⓘ Maintainer wanted:** The author maintains this irregularly; updates may be a long time apart. Contributions are welcome: fork and open a Pull Request, or email tzhanq@126.com to be added as a collaborator.
@@ -29,7 +29,7 @@ v2 puts **recognition accuracy above everything**: rather over-box than miss one
 
 Above: the confirmed v2 interface draft — controls on the left, preview and scrub bar in the centre, anomaly frame list on the right.
 
-## v2 recognition design (in development)
+## v2 recognition design
 
 v1 used template matching plus local tracking and could lock onto the wrong place on real videos. v2 recognises every frame independently over the full frame, with several layers backing each other up:
 

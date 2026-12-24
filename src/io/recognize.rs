@@ -1,0 +1,351 @@
+//! v2 识别子进程：调用同目录 Python 运行时跑 recognize.py，读 JSON 逐帧候选。
+//!
+//! 运行时探测顺序（先命中先用）：
+//! 1. 环境变量 WATERMARK_PYTHON / WATERMARK_RECOGNIZE_SCRIPT（显式指定）
+//! 2. 打包环境（exe 同目录）：python/python.exe（Windows）或 python/python3，
+//!    脚本 recognition/recognize.py 或同目录 recognize.py，模型 recognition/models
+//! 3. 开发环境：从 exe 目录与当前目录向上找 v2-recognition/.venv/bin/python
+//!    + v2-recognition/recognize.py（也含编译期 CARGO_MANIFEST_DIR）
+//! 4. PATH 上的 python3/python（脚本仍须在上述位置找到）
+//!
+//! 进度：recognize.py 每帧打印一行「帧 N: 状态 候选 K」，本模块逐行读
+//! stdout 回调 progress(done,total)，GUI 在子线程跑、界面不假死。
+
+use crate::core::frame::Rect;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    pub rect: Rect,
+    pub score: f32,
+    pub suspected: bool, // true=疑似误报（橙），false=正常水印框
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RecognitionResult {
+    pub frames: Vec<Vec<Candidate>>, // 按帧号顺序，缺帧为空
+    pub total: usize,
+    pub normal: usize,
+    pub suspected: usize,
+    pub unrecognized: usize,
+}
+
+pub struct RecognizerPaths {
+    pub python: PathBuf,
+    pub script: PathBuf,
+    pub models_dir: Option<PathBuf>,
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+}
+
+/// 在 base 及其父目录（最多 6 层）里找相对路径。
+fn search_up(base: &Path, rel: &str) -> Option<PathBuf> {
+    let mut dir = Some(base.to_path_buf());
+    for _ in 0..6 {
+        let d = dir?;
+        let cand = d.join(rel);
+        if cand.exists() {
+            return Some(cand);
+        }
+        dir = d.parent().map(|p| p.to_path_buf());
+    }
+    None
+}
+
+pub fn find_recognizer() -> Result<RecognizerPaths, String> {
+    let bases: Vec<PathBuf> = [exe_dir(), std::env::current_dir().ok(), Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")))]
+        .into_iter()
+        .flatten()
+        .collect();
+
+    // 脚本
+    let script = std::env::var("WATERMARK_RECOGNIZE_SCRIPT")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| {
+            bases.iter().find_map(|b| {
+                search_up(b, "recognition/recognize.py")
+                    .or_else(|| search_up(b, "recognize.py"))
+                    .or_else(|| search_up(b, "v2-recognition/recognize.py"))
+            })
+        })
+        .ok_or_else(|| {
+            "找不到识别脚本 recognize.py（应放在软件同目录 recognition/ 下）。".to_string()
+        })?;
+
+    // Python 运行时
+    let py_names: &[&str] = if cfg!(windows) {
+        &["python/python.exe", "python.exe"]
+    } else {
+        &["python/python3", "python3"]
+    };
+    let python = std::env::var("WATERMARK_PYTHON")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| {
+            bases.iter().find_map(|b| {
+                py_names.iter().find_map(|n| search_up(b, n)).or_else(|| {
+                    search_up(b, "v2-recognition/.venv/bin/python")
+                        .or_else(|| search_up(b, "v2-recognition/.venv/Scripts/python.exe"))
+                })
+            })
+        })
+        .or_else(|| {
+            // PATH 兜底
+            let names: &[&str] = if cfg!(windows) { &["python.exe"] } else { &["python3", "python"] };
+            std::env::var("PATH").ok().and_then(|path_var| {
+                std::env::split_paths(&path_var)
+                    .find_map(|d| names.iter().map(|n| d.join(n)).find(|c| c.exists()))
+            })
+        })
+        .ok_or_else(|| {
+            "找不到 Python 运行时（打包版应带 python/ 目录，开发环境需 v2-recognition/.venv）。".to_string()
+        })?;
+
+    // 模型目录：脚本同目录 models 优先，其次 recognition/models
+    let models_dir = script
+        .parent()
+        .map(|d| d.join("models"))
+        .filter(|d| d.exists())
+        .or_else(|| bases.iter().find_map(|b| search_up(b, "recognition/models")));
+
+    Ok(RecognizerPaths { python, script, models_dir })
+}
+
+fn box_arg(b: Rect) -> String {
+    format!("{:.1},{:.1},{:.1},{:.1}", b.x, b.y, b.w, b.h)
+}
+
+/// 首帧 OCR：读框内文字，返回 (文字, 分数)。
+pub fn first_frame_ocr(input: &Path, first_box: Rect) -> Result<(String, f32), String> {
+    let paths = find_recognizer()?;
+    let mut cmd = Command::new(&paths.python);
+    cmd.arg(&paths.script)
+        .arg("--input").arg(input)
+        .arg("--box").arg(box_arg(first_box))
+        .arg("--first-frame-ocr");
+    if let Some(m) = &paths.models_dir {
+        cmd.arg("--models-dir").arg(m);
+    }
+    let out = cmd.output().map_err(|e| format!("运行识别子进程失败：{e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        return Err(format!(
+            "首帧识别失败：{}",
+            String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("未知错误")
+        ));
+    }
+    let text = json_string(&stdout, "first_frame_text").unwrap_or_default();
+    let score = json_number(&stdout, "score").unwrap_or(0.0) as f32;
+    Ok((text, score))
+}
+
+/// 全视频逐帧识别。progress(done,total) 每帧回调；cancel 置位则杀子进程。
+pub fn recognize_video(
+    input: &Path,
+    text: &str,
+    first_box: Rect,
+    total_hint: usize,
+    progress: &dyn Fn(usize, usize),
+    cancel: &AtomicBool,
+) -> Result<RecognitionResult, String> {
+    let paths = find_recognizer()?;
+    let out_path = std::env::temp_dir().join(format!(
+        "watermark-recognize-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let mut cmd = Command::new(&paths.python);
+    cmd.arg(&paths.script)
+        .arg("--input").arg(input)
+        .arg("--text").arg(text)
+        .arg("--box").arg(box_arg(first_box))
+        .arg("--out").arg(&out_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(m) = &paths.models_dir {
+        cmd.arg("--models-dir").arg(m);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("启动识别子进程失败：{e}"))?;
+    let stdout = child.stdout.take().expect("stdout piped");
+    let mut done = 0usize;
+    for line in BufReader::new(stdout).lines() {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&out_path);
+            return Err("已取消识别。".to_string());
+        }
+        let Ok(line) = line else { break };
+        if line.starts_with("帧 ") {
+            done += 1;
+            progress(done, total_hint.max(done));
+        }
+    }
+    let status = child.wait().map_err(|e| format!("等待识别子进程失败：{e}"))?;
+    if !status.success() {
+        let mut err_text = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            use std::io::Read;
+            let _ = e.read_to_string(&mut err_text);
+        }
+        let _ = std::fs::remove_file(&out_path);
+        return Err(format!(
+            "识别失败：{}",
+            err_text.lines().last().unwrap_or("未知错误")
+        ));
+    }
+    let json = std::fs::read_to_string(&out_path)
+        .map_err(|e| format!("读识别结果失败：{e}"))?;
+    let _ = std::fs::remove_file(&out_path);
+    parse_result(&json)
+}
+
+/// 解析 recognize.py 输出 JSON（手写解析，不引 serde）。
+pub fn parse_result(json: &str) -> Result<RecognitionResult, String> {
+    let mut result = RecognitionResult::default();
+    if let Some(summary_at) = json.find("\"summary\"") {
+        let s = &json[summary_at..];
+        result.total = json_number(s, "total").unwrap_or(0.0) as usize;
+        result.normal = json_number(s, "normal").unwrap_or(0.0) as usize;
+        result.suspected = json_number(s, "suspected").unwrap_or(0.0) as usize;
+        result.unrecognized = json_number(s, "unrecognized").unwrap_or(0.0) as usize;
+    }
+    // 逐帧：找每个 "frame": N 段，段内 candidates 数组逐个对象解析
+    let frames_at = json.find("\"frames\"").ok_or("识别结果缺少 frames")?;
+    let body = &json[frames_at..];
+    let mut pos = 0usize;
+    while let Some(rel) = body[pos..].find("\"frame\":") {
+        let seg_start = pos + rel;
+        let seg_end = body[seg_start + 8..]
+            .find("\"frame\":")
+            .map(|r| seg_start + 8 + r)
+            .unwrap_or(body.len());
+        let seg = &body[seg_start..seg_end];
+        let frame_idx = json_number(seg, "frame").unwrap_or(0.0) as usize;
+        let mut cands = Vec::new();
+        if let Some(c_at) = seg.find("\"candidates\"") {
+            let cbody = &seg[c_at..];
+            let mut cpos = 0usize;
+            while let Some(open_rel) = cbody[cpos..].find('{') {
+                let open = cpos + open_rel;
+                // 对象结束：配平括号（字符串内无括号，recognize 输出可保证）
+                let mut depth = 0i32;
+                let mut end = None;
+                for (i, ch) in cbody[open..].char_indices() {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = Some(open + i + 1);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(end) = end else { break };
+                let obj = &cbody[open..end];
+                if let (Some(x), Some(y), Some(w), Some(h)) = (
+                    json_number(obj, "x"),
+                    json_number(obj, "y"),
+                    json_number(obj, "w"),
+                    json_number(obj, "h"),
+                ) {
+                    cands.push(Candidate {
+                        rect: Rect::new(x as f32, y as f32, w as f32, h as f32),
+                        score: json_number(obj, "score").unwrap_or(0.0) as f32,
+                        suspected: json_string(obj, "status").as_deref() != Some("normal"),
+                        source: json_string(obj, "source").unwrap_or_default(),
+                    });
+                }
+                cpos = end;
+            }
+        }
+        if frame_idx >= result.frames.len() {
+            result.frames.resize_with(frame_idx + 1, Vec::new);
+        }
+        result.frames[frame_idx] = cands;
+        pos = seg_end;
+        if seg_end >= body.len() {
+            break;
+        }
+    }
+    if result.total == 0 {
+        result.total = result.frames.len();
+    }
+    Ok(result)
+}
+
+/// 取 JSON 里第一个 "key": 数值。
+pub fn json_number(json: &str, key: &str) -> Option<f64> {
+    let pat = format!("\"{key}\"");
+    let at = json.find(&pat)? + pat.len();
+    let rest = json[at..].trim_start_matches([' ', ':', '\t']);
+    let num: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | '.' | 'e' | 'E' | '+'))
+        .collect();
+    num.parse().ok()
+}
+
+/// 取 JSON 里第一个 "key": "字符串"（处理 \" 与 \\ 转义）。
+pub fn json_string(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let at = json.find(&pat)? + pat.len();
+    let rest = json[at..].trim_start_matches([' ', ':', '\t']);
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => break,
+            },
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sample_result() {
+        let json = r#"{"target_text":"青青草原","summary":{"total":2,"normal":1,"suspected":0,"unrecognized":1},
+        "frames":[
+          {"frame":0,"time_sec":0.0,"status":"normal","candidates":[
+            {"x":10.0,"y":20.0,"w":160.0,"h":40.0,"score":0.95,"source":"ocr-v6/original","status":"normal","matched_text":"青青草原","detail":"","sources":[]},
+            {"x":300.0,"y":50.0,"w":150.0,"h":38.0,"score":0.4,"source":"template-char","status":"suspected","matched_text":"","detail":"","sources":[]}]},
+          {"frame":1,"time_sec":0.04,"status":"unrecognized","candidates":[]}
+        ]}"#;
+        let r = parse_result(json).unwrap();
+        assert_eq!(r.total, 2);
+        assert_eq!(r.normal, 1);
+        assert_eq!(r.unrecognized, 1);
+        assert_eq!(r.frames.len(), 2);
+        assert_eq!(r.frames[0].len(), 2);
+        assert!(!r.frames[0][0].suspected);
+        assert!(r.frames[0][1].suspected);
+        assert_eq!(r.frames[0][0].rect.x, 10.0);
+        assert!(r.frames[1].is_empty());
+    }
+}
