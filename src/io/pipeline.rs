@@ -1,0 +1,358 @@
+//! 唯一处理流水线：GUI 与 CLI 共用（解码→逐帧跟踪→模糊→编码）。
+//! 不确定帧段先缓存，等后续确定帧出现后回补复检再按序写出（规格 7）；
+//! 缓存超上限则该段直接报不确定并继续，不爆内存、不悄悄放过。
+
+use super::ffmpeg::{extract_frame, find_ffmpeg, probe, Decoder, Encoder, VideoInfo};
+use crate::core::blur::blur_rect;
+use crate::core::frame::{GrayImage, Rect, RgbFrame};
+use crate::core::layout::WatermarkLayout;
+use crate::core::tracker::{FrameTrack, TrackMode, Tracker};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Debug)]
+pub struct ProcessOptions {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub text: String,
+    pub initial_box: Rect,
+    /// 用户框选所在帧的时间（秒），模板从该帧提取。
+    pub initial_time_sec: f64,
+    pub padding: f32,
+    pub blur_radius: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct UncertainSegment {
+    pub start_frame: u64,
+    pub end_frame: u64, // 含
+    pub start_sec: f64,
+    pub end_sec: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProcessReport {
+    pub info: VideoInfo,
+    pub total_frames: u64,
+    pub tracked_frames: u64,
+    pub relocalized_frames: u64,
+    pub backfilled_frames: u64,
+    pub uncertain_segments: Vec<UncertainSegment>,
+    pub frames: Vec<FrameTrack>,
+    pub template_sample_counts: Vec<usize>,
+    pub output: PathBuf,
+}
+
+impl ProcessReport {
+    pub fn uncertain_frames(&self) -> u64 {
+        self.total_frames - self.tracked_frames
+    }
+    /// 手写 JSON（不引 serde 依赖），供 CLI --report-json 与自动验证。
+    pub fn to_json(&self) -> String {
+        let mut s = String::new();
+        s.push_str("{\n");
+        s.push_str(&format!(
+            "  \"width\": {}, \"height\": {}, \"fps\": {:.3}, \"duration_sec\": {:.3}, \"has_audio\": {},\n",
+            self.info.width, self.info.height, self.info.fps, self.info.duration_sec,
+            self.info.has_audio
+        ));
+        s.push_str(&format!(
+            "  \"total_frames\": {}, \"tracked_frames\": {}, \"relocalized_frames\": {}, \"backfilled_frames\": {}, \"uncertain_frames\": {},\n",
+            self.total_frames,
+            self.tracked_frames,
+            self.relocalized_frames,
+            self.backfilled_frames,
+            self.uncertain_frames()
+        ));
+        s.push_str("  \"uncertain_segments\": [");
+        for (i, seg) in self.uncertain_segments.iter().enumerate() {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(&format!(
+                "{{\"start_frame\": {}, \"end_frame\": {}, \"start_sec\": {:.3}, \"end_sec\": {:.3}}}",
+                seg.start_frame, seg.end_frame, seg.start_sec, seg.end_sec
+            ));
+        }
+        s.push_str("],\n  \"frames\": [\n");
+        for (i, f) in self.frames.iter().enumerate() {
+            let box_json = match f.full_box {
+                Some(b) => format!(
+                    "{{\"x\": {:.2}, \"y\": {:.2}, \"w\": {:.2}, \"h\": {:.2}}}",
+                    b.x, b.y, b.w, b.h
+                ),
+                None => "null".to_string(),
+            };
+            let scores: Vec<String> = f.char_scores.iter().map(|v| format!("{v:.3}")).collect();
+            let recognized: Vec<String> =
+                f.recognized.iter().map(|v| v.to_string()).collect();
+            s.push_str(&format!(
+                "    {{\"index\": {}, \"mode\": \"{}\", \"box\": {}, \"joint\": {:.3}, \"char_scores\": [{}], \"recognized\": [{}], \"scale\": {:.3}}}{}\n",
+                f.index,
+                f.mode.as_str(),
+                box_json,
+                f.joint,
+                scores.join(", "),
+                recognized.join(", "),
+                f.scale,
+                if i + 1 < self.frames.len() { "," } else { "" }
+            ));
+        }
+        s.push_str("  ]\n}\n");
+        s
+    }
+}
+
+pub enum ProcessError {
+    Message(String),
+    Cancelled,
+}
+
+impl std::fmt::Display for ProcessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Message(m) => write!(f, "{m}"),
+            Self::Cancelled => write!(f, "已取消"),
+        }
+    }
+}
+
+/// 不确定帧缓存上限（帧数与字节双限）。
+const MAX_BUFFERED_FRAMES: usize = 120;
+const MAX_BUFFERED_BYTES: usize = 384 * 1024 * 1024;
+
+pub fn process_video(
+    opts: &ProcessOptions,
+    progress: &dyn Fn(u64, u64),
+    cancel: &AtomicBool,
+) -> Result<ProcessReport, ProcessError> {
+    let err = |m: String| ProcessError::Message(m);
+    // 输入/输出校验（错误路径不崩溃，规格 16）
+    if !opts.input.exists() {
+        return Err(err(format!("输入文件不存在：{}", opts.input.display())));
+    }
+    let same_file = match (opts.input.canonicalize(), opts.output.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => opts.input == opts.output,
+    };
+    if same_file {
+        return Err(err("输出文件不能和输入文件相同（不覆盖原文件）".to_string()));
+    }
+    if opts.output.exists() {
+        return Err(err(format!(
+            "输出文件已存在，不覆盖：{}，请换一个输出路径",
+            opts.output.display()
+        )));
+    }
+    let ext_ok = opts
+        .output
+        .extension()
+        .map(|e| {
+            matches!(
+                e.to_string_lossy().to_lowercase().as_str(),
+                "mp4" | "mkv" | "mov"
+            )
+        })
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err(err("输出文件请用 .mp4 / .mkv / .mov 后缀".to_string()));
+    }
+    if let Some(parent) = opts.output.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            return Err(err(format!("输出目录不存在：{}", parent.display())));
+        }
+    }
+
+    let ffmpeg = find_ffmpeg().map_err(err)?;
+    let info = probe(&ffmpeg, &opts.input).map_err(err)?;
+    let layout = WatermarkLayout::from_full_box(&opts.text, opts.initial_box).map_err(err)?;
+    let initial_frame =
+        extract_frame(&ffmpeg, &opts.input, &info, opts.initial_time_sec).map_err(err)?;
+    let initial_gray = GrayImage::from_rgb(&initial_frame);
+    let mut tracker = Tracker::new(layout, &initial_gray).map_err(err)?;
+
+    let mut decoder = Decoder::spawn(&ffmpeg, &opts.input, &info).map_err(err)?;
+    let mut encoder = Encoder::spawn(&ffmpeg, &opts.input, &opts.output, &info).map_err(err)?;
+
+    let estimated = info.estimated_frames().max(1);
+    let mut report_frames: Vec<FrameTrack> = Vec::new();
+    // 不确定帧缓存：(帧号, 原始帧, 跟踪结果占位)
+    let mut buffered: Vec<(u64, RgbFrame)> = Vec::new();
+    let mut buffered_bytes = 0usize;
+    let mut frame_index: u64 = 0;
+
+    // 写出一帧（有框则模糊）
+    macro_rules! write_frame {
+        ($frame:expr, $track:expr) => {{
+            let mut frame = $frame;
+            if let Some(b) = $track.full_box {
+                blur_rect(&mut frame, b.expand(opts.padding), opts.blur_radius);
+            }
+            if let Err(e) = encoder.write_frame(&frame) {
+                decoder.kill();
+                encoder.kill();
+                let _ = std::fs::remove_file(&opts.output);
+                return Err(err(e));
+            }
+        }};
+    }
+
+    let mut cancelled = false;
+    while let Some(frame) = decoder.next_frame() {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let gray = GrayImage::from_rgb(&frame);
+        let track = tracker.process_frame(&gray);
+        progress(frame_index + 1, estimated);
+        if track.full_box.is_some() {
+            // 先处理缓存的不确定帧：用本帧新位置回补复检（规格 7）
+            if !buffered.is_empty() {
+                let hint = track.full_box.unwrap();
+                let pending = std::mem::take(&mut buffered);
+                buffered_bytes = 0;
+                for (idx, buffered_frame) in pending {
+                    let bgray = GrayImage::from_rgb(&buffered_frame);
+                    let backfilled = tracker.recheck_at(&bgray, hint, idx);
+                    let final_track = match backfilled {
+                        Some(t) => t,
+                        None => FrameTrack {
+                            index: idx,
+                            full_box: None,
+                            char_scores: vec![0.0; tracker.layout().char_count()],
+                            recognized: vec![false; tracker.layout().char_count()],
+                            joint: -1.0,
+                            mode: TrackMode::Uncertain,
+                            scale: track.scale,
+                        },
+                    };
+                    write_frame!(buffered_frame, final_track);
+                    report_frames.push(final_track);
+                }
+            }
+            write_frame!(frame, track);
+            report_frames.push(track);
+        } else {
+            buffered_bytes += frame.data.len();
+            buffered.push((frame_index, frame));
+            if buffered.len() >= MAX_BUFFERED_FRAMES || buffered_bytes >= MAX_BUFFERED_BYTES {
+                // 缓存超限：该段报不确定并按序写出，继续处理
+                let pending = std::mem::take(&mut buffered);
+                buffered_bytes = 0;
+                for (idx, buffered_frame) in pending {
+                    let final_track = FrameTrack {
+                        index: idx,
+                        full_box: None,
+                        char_scores: vec![0.0; tracker.layout().char_count()],
+                        recognized: vec![false; tracker.layout().char_count()],
+                        joint: -1.0,
+                        mode: TrackMode::Uncertain,
+                        scale: track.scale,
+                    };
+                    write_frame!(buffered_frame, final_track);
+                    report_frames.push(final_track);
+                }
+            }
+        }
+        frame_index += 1;
+    }
+
+    if cancelled {
+        decoder.kill();
+        encoder.kill();
+        let _ = std::fs::remove_file(&opts.output);
+        return Err(ProcessError::Cancelled);
+    }
+    decoder.finish();
+
+    // 结尾仍不确定的帧：无后续帧可回补，报不确定写出
+    if !buffered.is_empty() {
+        let pending = std::mem::take(&mut buffered);
+        for (idx, buffered_frame) in pending {
+            let final_track = FrameTrack {
+                index: idx,
+                full_box: None,
+                char_scores: vec![0.0; tracker.layout().char_count()],
+                recognized: vec![false; tracker.layout().char_count()],
+                joint: -1.0,
+                mode: TrackMode::Uncertain,
+                scale: 1.0,
+            };
+            write_frame!(buffered_frame, final_track);
+            report_frames.push(final_track);
+        }
+    }
+
+    if let Err(e) = encoder.finish() {
+        let _ = std::fs::remove_file(&opts.output);
+        return Err(err(e));
+    }
+    if frame_index == 0 {
+        let _ = std::fs::remove_file(&opts.output);
+        return Err(err("没有解码到任何画面帧，文件可能已损坏".to_string()));
+    }
+
+    report_frames.sort_by_key(|f| f.index);
+    let total = report_frames.len() as u64;
+    let tracked = report_frames.iter().filter(|f| f.full_box.is_some()).count() as u64;
+    let relocalized = report_frames
+        .iter()
+        .filter(|f| f.mode == TrackMode::Relocalized)
+        .count() as u64;
+    let backfilled = report_frames
+        .iter()
+        .filter(|f| f.mode == TrackMode::Backfilled)
+        .count() as u64;
+    let mut uncertain_segments = Vec::new();
+    let mut seg_start: Option<u64> = None;
+    for f in &report_frames {
+        if f.full_box.is_none() {
+            if seg_start.is_none() {
+                seg_start = Some(f.index);
+            }
+        } else if let Some(start) = seg_start.take() {
+            uncertain_segments.push(make_segment(start, f.index - 1, info.fps));
+        }
+    }
+    if let Some(start) = seg_start {
+        uncertain_segments.push(make_segment(start, total - 1, info.fps));
+    }
+
+    Ok(ProcessReport {
+        info,
+        total_frames: total,
+        tracked_frames: tracked,
+        relocalized_frames: relocalized,
+        backfilled_frames: backfilled,
+        uncertain_segments,
+        frames: report_frames,
+        template_sample_counts: tracker.template_sample_counts(),
+        output: opts.output.clone(),
+    })
+}
+
+fn make_segment(start: u64, end: u64, fps: f64) -> UncertainSegment {
+    UncertainSegment {
+        start_frame: start,
+        end_frame: end,
+        start_sec: start as f64 / fps,
+        end_sec: (end + 1) as f64 / fps,
+    }
+}
+
+/// 默认输出路径：原名_模糊.mp4，已存在则加序号，绝不覆盖。
+pub fn default_output_path(input: &Path) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "video".to_string());
+    let dir = input.parent().unwrap_or_else(|| Path::new("."));
+    let mut candidate = dir.join(format!("{stem}_模糊.mp4"));
+    let mut n = 2;
+    while candidate.exists() {
+        candidate = dir.join(format!("{stem}_模糊{n}.mp4"));
+        n += 1;
+    }
+    candidate
+}

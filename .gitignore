@@ -1,0 +1,19 @@
+# 构建产物
+/target/
+
+# ffmpeg 二进制不进源码仓库（便携包走 Release 附件）
+/tools/ffmpeg
+/tools/ffmpeg.exe
+/tools/ffprobe.exe
+/tools/win64/
+/tools/*.zip
+/tools/*.tar.xz
+/tools/GPLv3.txt
+/tools/ffmpeg-readme.txt
+
+# 合成验证数据与输出
+/testdata/
+
+# 便携包
+/dist/
+*.zip

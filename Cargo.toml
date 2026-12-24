@@ -1,0 +1,16 @@
+[package]
+name = "watermark-tracker-blur"
+version = "0.1.0"
+edition = "2021"
+description = "视频水印跟踪区域模糊：固定文字水印逐字跟踪（移动/跳变/半透明/单字反推），区域模糊导出"
+
+[dependencies]
+rayon = "1.12"
+eframe = { version = "0.32", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.32"
+rfd = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
