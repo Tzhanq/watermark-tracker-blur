@@ -8,7 +8,7 @@
 > **📌 Built for personal needs: this software is custom-built for one person's real use, chasing extreme recognition accuracy with no regard for size and no slimming down. It is large because it bundles several large models and a complete runtime — in exchange, you just unzip it and run it, with nothing else to download, install or configure.**
 
 > [!WARNING]
-> **⚠ Note:** Currently provided as a Windows 64-bit portable package v2.0.0 (unzip and run, no install); other platforms are untested. v1 has a known recognition-accuracy problem on real videos (it can lock onto the wrong place for seconds); v2 is released (see Download) with the recognition design below; still check the anomaly list frame by frame.
+> **⚠ Note:** Currently provided as a Windows 64-bit portable package (latest on Releases) (unzip and run, no install); other platforms are untested. v1 has a known recognition-accuracy problem on real videos (it can lock onto the wrong place for seconds); v2 is released (see Download) with the recognition design below; still check the anomaly list frame by frame.
 
 > [!WARNING]
 > **ⓘ Maintainer wanted:** The author maintains this irregularly; updates may be a long time apart. Contributions are welcome: fork and open a Pull Request, or email tzhanq@126.com to be added as a collaborator.
@@ -42,6 +42,46 @@ v1 used template matching plus local tracking and could lock onto the wrong plac
 - **First-frame OCR** fills in the watermark text automatically for checking, no typing needed.
 - **Preview transport**: previous/next second, previous/next frame, play/pause; padding, strength, feathering and corner radius preview live on the current frame.
 - **Output filename** defaults to the first five characters of the original name plus "-模糊" (blurred).
+
+## Three recognition modes (dropdown, last choice remembered)
+
+| Mode | Description |
+|---|---|
+| Template only | Zero OCR. Whole-string / per-character / radical templates from the boxed pixels; any character, any radical, mirrored or flipped text can match |
+| Hybrid (default) | Template positioning per frame + OCR first-frame reading and spot-check correction |
+| OCR only | Text recognition only; OCR passes 1–5 selectable |
+
+Shared rules: every frame gets a box; max boxes per frame 1–5 (default 1); automatic box size follows the first user-drawn box, manual edits override; low-confidence frames are reported as anomalies; manual fixes can re-box ±0.3–3 s forward/backward/both; start/pause/stop, drag-and-drop loading, append-only run log.
+
+## Test report (real videos)
+
+Measured on a throttled 1.5-core VM (recognition time); on the user's Windows machine template/hybrid averaged about 28–29 ms/frame. No per-frame manual ground truth was annotated, so no claim of every frame being perfect; sampled frames were checked visually.
+
+### Original video (1440×1080, 792 frames, box 129×46)
+
+| Mode | Hit | Suspected | Unrecognized | Avg ms/frame | Max ms/frame |
+|---|---|---|---|---|---|
+| Template | 792/792 | 0 | 0 | 38.1 | 130.0 |
+| Hybrid (OCR 3 passes) | 792/792 | 0 | 0 | 37.9 | 205.4 |
+| OCR only (3 passes) | 706/792 | 86 | 0 | 800.2 | 1376.8 |
+
+![Original video 19–25s template samples](docs/evidence-v25/template-19-25s.png)
+
+### Test video 2 (1440×1080, 30fps, 95 frames, moving watermark with cuts, box 95×32)
+
+| Mode | Hit | Suspected | Unrecognized | Avg ms/frame | Max ms/frame |
+|---|---|---|---|---|---|
+| Template | 95/95 | 0 | 0 | 30.5 | 91.8 |
+| Hybrid (OCR 3 passes) | 95/95 | 0 | 0 | 34.9 | 145.7 |
+| OCR only (3 passes) | 79/95 | 16 | 0 | 748.0 | 1294.0 |
+
+![Test 2 template samples](docs/evidence-test2/template-sheet.png)
+
+![Test 2 hybrid samples](docs/evidence-test2/hybrid-sheet.png)
+
+![Test 2 OCR samples](docs/evidence-test2/ocr-sheet.png)
+
+Conclusion: template and hybrid hit every frame on both real videos with one locked-size box per frame; OCR-only is clearly weaker in speed and suspected rate, disclosed honestly. Hybrid is the recommended default.
 
 ## v1 features (current download)
 
