@@ -15,7 +15,11 @@ use crate::core::frame::Rect;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct Candidate {
@@ -132,46 +136,111 @@ pub fn find_recognizer() -> Result<RecognizerPaths, String> {
     Ok(RecognizerPaths { python, script, models_dir })
 }
 
+
+/// 常驻预热 OCR 服务：软件打开即后台加载+热身，框选松手只走请求，≤0.5秒出字。
+struct OcrServer {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    rx: Receiver<String>,
+}
+static OCR_SERVER: OnceLock<Mutex<Option<OcrServer>>> = OnceLock::new();
+
+fn spawn_ocr_server() -> Result<OcrServer, String> {
+    let paths = find_recognizer()?;
+    let mut cmd = Command::new(&paths.python);
+    cmd.env_remove("PYTHONHOME").env_remove("PYTHONPATH");
+    hide_window(&mut cmd);
+    cmd.arg(&paths.script).arg("--serve")
+        .arg("--input").arg("warmup").arg("--box").arg("0,0,1,1")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(m) = &paths.models_dir {
+        cmd.arg("--models-dir").arg(m);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("启动OCR预热服务失败：{e}"))?;
+    let stdin = child.stdin.take().ok_or("OCR服务无stdin")?;
+    let stdout = child.stdout.take().ok_or("OCR服务无stdout")?;
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            match line {
+                Ok(l) => { if tx.send(l).is_err() { break; } }
+                Err(_) => break,
+            }
+        }
+    });
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            for _ in BufReader::new(stderr).lines() {}
+        });
+    }
+    match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(l) if l.trim() == "READY" => Ok(OcrServer { child, stdin, rx }),
+        Ok(l) => Err(format!("OCR预热服务异常：{l}")),
+        Err(e) => {
+            let _ = child.kill();
+            Err(format!("OCR预热超时（60秒）：{e}"))
+        }
+    }
+}
+
+/// 软件打开时调用：后台预热，不阻塞界面。
+pub fn warmup_ocr() {
+    std::thread::spawn(|| {
+        let cell = OCR_SERVER.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = cell.lock() {
+            if guard.is_none() {
+                *guard = spawn_ocr_server().ok();
+            }
+        }
+    });
+}
+
+fn json_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 fn box_arg(b: Rect) -> String {
     format!("{:.1},{:.1},{:.1},{:.1}", b.x, b.y, b.w, b.h)
 }
 
-/// 首帧 OCR：只识别框内小图，结果走 JSON 文件传递（编码不坏）。
+/// 首帧 OCR：走常驻预热服务，框选松手≤0.5秒出字；超时杀服务并报真实原因。
 pub fn first_frame_ocr(input: &Path, first_box: Rect) -> Result<(String, f32), String> {
-    let paths = find_recognizer()?;
-    let out_path = std::env::temp_dir().join(format!(
-        "watermark-first-frame-{}-{}.json",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    let mut cmd = Command::new(&paths.python);
-    cmd.env_remove("PYTHONHOME").env_remove("PYTHONPATH");
-    hide_window(&mut cmd);
-    cmd.arg(&paths.script)
-        .arg("--input").arg(input)
-        .arg("--box").arg(box_arg(first_box))
-        .arg("--first-frame-ocr")
-        .arg("--out").arg(&out_path);
-    if let Some(m) = &paths.models_dir {
-        cmd.arg("--models-dir").arg(m);
+    let cell = OCR_SERVER.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().map_err(|_| "OCR服务锁损坏".to_string())?;
+    if guard.is_none() {
+        *guard = Some(spawn_ocr_server()?);
     }
-    let out = cmd.output().map_err(|e| format!("运行识别子进程失败：{e}"))?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&out_path);
-        return Err(format!(
-            "首帧识别失败：{}",
-            String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("未知错误")
-        ));
+    let req = format!(
+        "{{\"input\":\"{}\",\"box\":[{:.1},{:.1},{:.1},{:.1}]}}",
+        json_escape(&input.to_string_lossy()),
+        first_box.x, first_box.y, first_box.w, first_box.h
+    );
+    let server = guard.as_mut().unwrap();
+    if writeln!(server.stdin, "{req}").and_then(|_| server.stdin.flush()).is_err() {
+        let mut dead = guard.take().unwrap();
+        let _ = dead.child.kill();
+        *guard = Some(spawn_ocr_server()?);
+        let server = guard.as_mut().unwrap();
+        writeln!(server.stdin, "{req}").and_then(|_| server.stdin.flush())
+            .map_err(|e| format!("OCR服务写入失败：{e}"))?;
     }
-    let json = std::fs::read_to_string(&out_path)
-        .map_err(|e| format!("读首帧识别结果失败：{e}"))?;
-    let _ = std::fs::remove_file(&out_path);
-    let text = json_string(&json, "first_frame_text").unwrap_or_default();
-    let score = json_number(&json, "score").unwrap_or(0.0) as f32;
-    Ok((text, score))
+    let server = guard.as_mut().unwrap();
+    match server.rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(line) => {
+            if let Some(err) = json_string(&line, "error") {
+                return Err(format!("首帧识别失败：{err}"));
+            }
+            let text = json_string(&line, "first_frame_text").unwrap_or_default();
+            let score = json_number(&line, "score").unwrap_or(0.0) as f32;
+            Ok((text, score))
+        }
+        Err(_) => {
+            let mut dead = guard.take().unwrap();
+            let _ = dead.child.kill();
+            let _ = dead.child.wait();
+            Err("首帧识别超时（5秒），已终止识别进程，请重试或手动填写文字。".to_string())
+        }
+    }
 }
 
 
@@ -224,32 +293,77 @@ pub fn recognize_video_with_options(
     }
     let mut child = cmd.spawn().map_err(|e| format!("启动识别子进程失败：{e}"))?;
     let stdout = child.stdout.take().expect("stdout piped");
-    let mut done = 0usize;
-    for line in BufReader::new(stdout).lines() {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&out_path);
-            return Err("已取消识别。".to_string());
+    let (tx, rx) = channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            match line {
+                Ok(l) => { if tx.send(l).is_err() { break; } }
+                Err(_) => break,
+            }
         }
-        let Ok(line) = line else { break };
-        if line.starts_with("帧 ") {
-            done += 1;
-            progress(done, total_hint.max(done));
+    });
+    // stderr 必须持续排空：管道写满会让子进程永久阻塞（卡死+发热根源之一）
+    let (etx, erx) = channel::<String>();
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                if let Ok(l) = line {
+                    let _ = etx.send(l);
+                }
+            }
+        });
+    }
+    let mut done = 0usize;
+    let mut cancelled = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            let _ = child.kill();
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => {
+                if line.starts_with("帧 ") {
+                    done += 1;
+                    progress(done, total_hint.max(done));
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     let status = child.wait().map_err(|e| format!("等待识别子进程失败：{e}"))?;
-    if !status.success() {
-        let mut err_text = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            use std::io::Read;
-            let _ = e.read_to_string(&mut err_text);
+    if cancelled {
+        // 保留已识别帧：脚本每10帧增量写结果，读部分结果补齐未识别帧
+        if let Ok(json) = std::fs::read_to_string(&out_path) {
+            let _ = std::fs::remove_file(&out_path);
+            if let Ok(mut partial) = parse_result(&json) {
+                if partial.frames.len() < total_hint {
+                    partial.frames.resize_with(total_hint, Vec::new);
+                }
+                partial.total = partial.frames.len();
+                partial.unrecognized = partial.frames.iter().filter(|f| f.is_empty()).count();
+                return Ok(partial);
+            }
         }
         let _ = std::fs::remove_file(&out_path);
-        return Err(format!(
-            "识别失败：{}",
-            err_text.lines().last().unwrap_or("未知错误")
-        ));
+        return Err("已终止识别（尚无已识别帧）。".to_string());
+    }
+    if !status.success() {
+        let mut err_lines: Vec<String> = Vec::new();
+        while let Ok(l) = erx.try_recv() {
+            err_lines.push(l);
+        }
+        let _ = std::fs::remove_file(&out_path);
+        let detail = err_lines.iter().rev()
+            .find(|l| !l.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("识别进程退出码 {:?}", status.code()));
+        return Err(format!("识别失败：{detail}"));
     }
     let json = std::fs::read_to_string(&out_path)
         .map_err(|e| format!("读识别结果失败：{e}"))?;

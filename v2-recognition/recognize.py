@@ -27,6 +27,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 import cv2
 import numpy as np
+cv2.setNumThreads(max(1, min(4, os.cpu_count() or 1)))
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_MODELS = {
@@ -167,13 +168,92 @@ def text_match_hypotheses(ocr_text, target):
     return []
 
 
+
+def load_rec_engine(models_dir):
+    """首帧读字专用：只加载识别模型，不加载检测模型，冷启动快一个量级。"""
+    rec = os.path.join(models_dir, "PP-OCRv6_rec_medium.onnx")
+    if not os.path.exists(rec):
+        raise RuntimeError(f"识别模型缺失: {rec}")
+    from rapidocr import RapidOCR
+    return RapidOCR(params={
+        "Rec.model_path": rec,
+        "Global.use_det": False, "Global.use_cls": False, "Global.use_rec": True,
+        "Global.log_level": "warning",
+    })
+
+
+def ocr_crop_text(eng, frame_bgr, box):
+    """框内小图读字：一遍原图，低分才 CLAHE 第二遍。"""
+    x, y, w, h = [int(v) for v in box]
+    pad = max(4, h // 4)
+    crop = frame_bgr[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad]
+    if crop.size == 0:
+        return "", 0.0
+    scale = max(1, min(2, 96 // max(1, h)))
+    big = cv2.resize(crop, None, fx=scale, fy=scale,
+                     interpolation=cv2.INTER_CUBIC) if scale > 1 else crop
+    best = ("", 0.0)
+    for img in (big, enhance_variants(big)["clahe"]):
+        r = eng(img, use_det=False, use_cls=False, use_rec=True)
+        if r is not None and r.txts:
+            for txt, conf in zip(r.txts, r.scores):
+                txt = "".join(txt.split())
+                if conf > best[1]:
+                    best = (txt, float(conf))
+        if best[1] >= 0.85:
+            break
+    return best
+
+
+def read_first_frame(path):
+    if path.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")):
+        img = cv2.imread(path)
+        if img is None:
+            raise RuntimeError(f"打不开图片: {path}")
+        return img
+    cap = cv2.VideoCapture(path)
+    try:
+        ok, frame = cap.read()
+    finally:
+        cap.release()
+    if not ok:
+        raise RuntimeError(f"读不到视频首帧: {path}")
+    return frame
+
+
+def serve(models_dir):
+    """常驻预热服务：启动加载+热身后打印 READY，stdin 每行一个 JSON 请求。"""
+    eng = load_rec_engine(models_dir)
+    dummy = np.full((48, 192, 3), 255, np.uint8)
+    cv2.putText(dummy, "test", (10, 34), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 2)
+    try:
+        eng(dummy, use_det=False, use_cls=False, use_rec=True)
+    except Exception:
+        pass
+    print("READY", flush=True)
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            frame = read_first_frame(req["input"])
+            txt, conf = ocr_crop_text(eng, frame, req["box"])
+            print(json.dumps({"first_frame_text": txt, "score": conf},
+                             ensure_ascii=False), flush=True)
+        except Exception as e:
+            print(json.dumps({"error": f"{type(e).__name__}: {e}"},
+                             ensure_ascii=False), flush=True)
+    return 0
+
+
 class Recognizer:
     def __init__(self, target_text, first_box, first_frame_bgr,
                  models=None, use_v5=True, ocr_variants=("original", "clahe", "inverted"),
                  det_limit=640, template_scales=(0.85, 1.0, 1.18), log=print,
                  technique="hybrid", ocr_passes=3, spot_check_every=30):
         assert technique in ("hybrid", "template", "ocr"), technique
-        assert ocr_passes in (1, 3, 5), ocr_passes
+        assert ocr_passes in (0, 1, 3, 5), ocr_passes
         self.technique = technique
         self.ocr_passes = ocr_passes
         self.spot_check_every = max(0, int(spot_check_every))
@@ -222,6 +302,8 @@ class Recognizer:
 
     def _ocr_plan(self, passes=None):
         passes = self.ocr_passes if passes is None else passes
+        if passes == 0:
+            return []
         plan = [("ocr-v6", "original")]
         if passes >= 3:
             plan += [("ocr-v6", "clahe"), ("ocr-v6", "inverted")]
@@ -269,7 +351,19 @@ class Recognizer:
     # ---------- OCR 层 ----------
     def _ocr_candidates(self, variants, passes=None):
         cands = []
-        for eng_name, var in self._ocr_plan(passes):
+        # OCR 输入限尺寸：长边压到 960，坐标按比例还原，检测模型内部再限 640
+        sample = variants["original"]
+        ds = min(1.0, 960.0 / max(sample.shape[:2]))
+        if ds < 1.0:
+            variants = {k: cv2.resize(v, None, fx=ds, fy=ds,
+                                      interpolation=cv2.INTER_AREA)
+                        for k, v in variants.items()}
+        inv = 1.0 / ds
+        t_start = time.time()
+        for pi, (eng_name, var) in enumerate(self._ocr_plan(passes)):
+            # 每帧0.3秒封顶：后续遍数只在预算内跑，第一遍结果已保留
+            if pi > 0 and time.time() - t_start > 0.16:
+                break
             eng = self._load_engine(eng_name)
             if eng is None:
                 continue
@@ -284,8 +378,8 @@ class Recognizer:
                     continue
                 for box, txt, conf in zip(r.boxes, r.txts, r.scores):
                     xs = [p[0] for p in box]; ys = [p[1] for p in box]
-                    bx, by = min(xs), min(ys)
-                    bw, bh = max(xs) - bx, max(ys) - by
+                    bx, by = min(xs) * inv, min(ys) * inv
+                    bw, bh = (max(xs) - min(xs)) * inv, (max(ys) - min(ys)) * inv
                     if bw < 4 or bh < 4:
                         continue
                     hyps = text_match_hypotheses(txt, self.target)
@@ -317,8 +411,19 @@ class Recognizer:
         return cands
 
     # ---------- 模板层 ----------
-    def _template_candidates(self, frame_bgr, names=None, kinds=None, scales=None):
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    def _template_candidates(self, frame_bgr, names=None, kinds=None, scales=None, region=None):
+        # 全图搜索降采样：宽>900 压到一半，匹配面积变 1/4，坐标还原
+        ox = oy = 0
+        if region is not None:
+            H, W = frame_bgr.shape[:2]
+            rx1 = max(0, int(region[0])); ry1 = max(0, int(region[1]))
+            rx2 = min(W, int(region[0] + region[2])); ry2 = min(H, int(region[1] + region[3]))
+            frame_bgr = frame_bgr[ry1:ry2, rx1:rx2]
+            ox, oy = rx1, ry1
+        ds = 0.5 if frame_bgr.shape[1] > 900 else 1.0
+        small = cv2.resize(frame_bgr, None, fx=ds, fy=ds,
+                           interpolation=cv2.INTER_AREA) if ds < 1.0 else frame_bgr
+        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         blur = cv2.GaussianBlur(gray, (0, 0), 3)
         hp = cv2.addWeighted(gray, 2.0, blur, -1.0, 128)
         imgs = {"gray": gray, "highpass": hp}
@@ -330,11 +435,16 @@ class Recognizer:
                 continue
             img = imgs[t["kind"]]
             for scale in (scales if scales is not None else self.template_scales):
-                tw = max(4, int(round(t["img"].shape[1] * scale)))
-                th = max(4, int(round(t["img"].shape[0] * scale)))
+                tw = max(4, int(round(t["img"].shape[1] * scale * ds)))
+                th = max(4, int(round(t["img"].shape[0] * scale * ds)))
                 if tw >= img.shape[1] or th >= img.shape[0]:
                     continue
-                tpl = cv2.resize(t["img"], (tw, th)) if scale != 1.0 else t["img"]
+                cache_key = (tw, th)
+                tpl = t.setdefault("_cache", {}).get(cache_key)
+                if tpl is None:
+                    tpl = cv2.resize(t["img"], (tw, th),
+                                     interpolation=cv2.INTER_AREA)
+                    t["_cache"][cache_key] = tpl
                 if tpl.std() < 3:  # 模板本身没纹理，匹配无意义
                     continue
                 res = cv2.matchTemplate(img, tpl, cv2.TM_CCOEFF_NORMED)
@@ -344,9 +454,9 @@ class Recognizer:
                     _, peak, _, loc = cv2.minMaxLoc(work)
                     if peak < t["thresh"]:
                         break
-                    px, py = loc
-                    full_x = px - t["off_x"] * scale
-                    full_y = py - t["off_y"] * scale
+                    px, py = loc[0] / ds, loc[1] / ds
+                    full_x = ox + px - t["off_x"] * scale
+                    full_y = oy + py - t["off_y"] * scale
                     score = float(peak)
                     if t["name"].startswith("sub"):
                         score *= 0.92  # 子块证据弱于整字
@@ -357,7 +467,8 @@ class Recognizer:
                         self.target[t["char_idx"]] if t["char_idx"] >= 0 else self.target,
                         f"corr={peak:.3f} scale={scale}"))
                     r = max(4, tw // 2)
-                    cv2.rectangle(work, (px - r, py - r), (px + r, py + r), -1, -1)
+                    cv2.rectangle(work, (loc[0] - r, loc[1] - r),
+                                  (loc[0] + r, loc[1] + r), -1, -1)
         # 子块单独命中噪声大：要求至少两个子块对同一整串框位置达成一致，
         # 或单个子块分数很高，才保留（真偏旁会有上/左上/右上多块互证）
         subs = [c for c in cands if c.source.startswith("template-sub")]
@@ -415,23 +526,29 @@ class Recognizer:
         H, W = frame_bgr.shape[:2]
         x1 = max(0, int(bx + vx - mx)); y1 = max(0, int(by + vy - my))
         x2 = min(W, int(bx + vx + bw + mx)); y2 = min(H, int(by + vy + bh + my))
-        gray, hp = self._gray_hp(frame_bgr)
+        roi_bgr = frame_bgr[y1:y2, x1:x2]
+        gray, hp = self._gray_hp(roi_bgr)
         best = None
+        peaks = {}
         for kind, img in (("highpass", hp), ("gray", gray)):
             tpl = next((t["img"] for t in self.templates
                         if t["name"] == "whole" and t["kind"] == kind), None)
             if tpl is None or tpl.std() < 3:
                 continue
-            roi = img[y1:y2, x1:x2]
+            roi = img
             if roi.shape[0] < tpl.shape[0] or roi.shape[1] < tpl.shape[1]:
                 continue
             res = cv2.matchTemplate(roi, tpl, cv2.TM_CCOEFF_NORMED)
             _, peak, _, loc = cv2.minMaxLoc(res)
+            peaks[kind] = float(peak)
             if best is None or peak > best[0]:
                 best = (float(peak), x1 + loc[0], y1 + loc[1], kind)
         if best is None:
             return None
         peak, px, py, kind = best
+        # 高通单独高分可能是背景纹理误锁（跳变后旧位置），须灰度互证
+        if peaks.get("gray", 0) < 0.45 and peak < 0.88:
+            return None
         if peak < 0.45:
             return None
         return Candidate(float(px), float(py), self.fw, self.fh, round(peak, 4),
@@ -441,12 +558,42 @@ class Recognizer:
 
     def _slow_path(self, frame_bgr, with_ocr=True):
         """全图整串→逐字→偏旁→OCR逐级，任一级高分即停（候选全保留合并）。"""
+        roi_cands = []
+        roi_near = None
+        if self.prev_box:
+            px, py, pw, ph = self.prev_box
+            vx, vy = self.velocity
+            region = (px + vx - pw * 0.8, py + vy - ph * 1.5,
+                      pw * 2.6, ph * 4.0)
+            roi_cands = self._template_candidates(
+                frame_bgr, names=("whole", "char", "sub-"),
+                kinds=("gray",), scales=(1.0,), region=region)
+            for c in roi_cands:
+                if (c.score >= 0.88 and abs(c.x - (px + vx)) < 0.35 * pw
+                        and abs(c.y - (py + vy)) < 0.6 * ph):
+                    roi_near = c
+                    break
         cands = self._template_candidates(frame_bgr, names=("whole", "char"),
-                                          kinds=("gray", "highpass"), scales=(1.0,))
+                                          kinds=("gray",), scales=(1.0,))
+        kept = self.merge(cands + roi_cands)
+        if kept and kept[0].score >= 0.85 and kept[0].source.startswith(
+                ("template-whole", "template-char")):
+            return kept
+        if roi_near is not None:
+            return self.merge(roi_cands)
+        cands = cands + roi_cands
         kept = self.merge(cands)
+        if not kept or kept[0].score < 0.62:
+            cands += self._template_candidates(frame_bgr, names=("whole", "char"),
+                                               kinds=("highpass",), scales=(1.0,))
+            kept = self.merge(cands)
         if not kept or kept[0].score < 0.75:
             cands += self._template_candidates(frame_bgr, names=("sub-",),
-                                               kinds=("gray", "highpass"), scales=(1.0,))
+                                               kinds=("gray",), scales=(1.0,))
+            kept = self.merge(cands)
+        if not kept or kept[0].score < 0.62:
+            cands += self._template_candidates(frame_bgr, names=("sub-",),
+                                               kinds=("highpass",), scales=(1.0,))
             kept = self.merge(cands)
         if (not kept or kept[0].score < 0.55) and self.template_scales != (1.0,):
             cands += self._template_candidates(
@@ -492,12 +639,12 @@ class Recognizer:
             spot = (self.technique == "hybrid" and self.spot_check_every
                     and self.frame_index > 0
                     and self.frame_index % self.spot_check_every == 0)
-            if fast is not None and fast.score >= 0.60 and not spot:
+            if fast is not None and fast.score >= 0.85 and not spot:
                 self.path_counts["fast"] += 1
                 self.last_path = "fast"
                 fast.sources = [fast.source]
                 status, kept = self._finish([fast])
-            elif spot and fast is not None and fast.score >= 0.60:
+            elif spot and fast is not None and fast.score >= 0.85:
                 # OCR抽查纠偏：1遍全图核对，对不上以OCR为准并保留多候选
                 self.path_counts["spot"] += 1
                 self.last_path = "spot"
@@ -524,34 +671,11 @@ class Recognizer:
         return status, kept
 
     def first_frame_ocr(self, frame_bgr):
-        """首帧只识别框内小图：v6一遍，低分再clahe一遍。返回(文字,分数)。"""
-        eng = self._load_engine("ocr-v6")
-        if eng is None:
-            return "", 0.0
-        x, y, w, h = int(self.fx), int(self.fy), int(self.fw), int(self.fh)
-        pad = max(4, h // 4)
-        crop = frame_bgr[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad]
-        if crop.size == 0:
-            return "", 0.0
-        scale = max(1, min(2, 96 // max(1, h)))
-        big = cv2.resize(crop, None, fx=scale, fy=scale,
-                         interpolation=cv2.INTER_CUBIC) if scale > 1 else crop
-        best = ("", 0.0)
-        variants = enhance_variants(big)
-        for var in ("original", "clahe"):
-            try:
-                r = eng(variants[var], use_det=False, use_cls=False, use_rec=True)
-            except Exception:
-                continue
-            if r is None or not r.txts:
-                continue
-            for txt, conf in zip(r.txts, r.scores):
-                txt = "".join(txt.split())
-                if conf > best[1]:
-                    best = (txt, float(conf))
-            if best[1] >= 0.85:
-                break
-        return best
+        if "rec-only" not in self.engines:
+            self.engines["rec-only"] = load_rec_engine(
+                os.path.dirname(self._models["v6_rec"]))
+        return ocr_crop_text(self.engines["rec-only"], frame_bgr,
+                             (self.fx, self.fy, self.fw, self.fh))
 
 
 def iter_frames(input_path, max_frames=0, stride=1):
@@ -606,11 +730,14 @@ def main(argv=None):
     ap.add_argument("--first-frame-ocr", action="store_true", help="只识别首帧框内文字")
     ap.add_argument("--technique", choices=("hybrid", "template", "ocr"),
                     default="hybrid", help="识别技术（默认混合）")
-    ap.add_argument("--ocr-passes", type=int, choices=(1, 3, 5), default=3,
+    ap.add_argument("--ocr-passes", type=int, choices=(0, 1, 3, 5), default=3,
                     help="OCR遍数：1=v6原图 3=v6三增强 5=加v5两遍")
+    ap.add_argument("--serve", action="store_true", help="常驻预热服务（首帧读字）")
     ap.add_argument("--spot-check-every", type=int, default=30,
                     help="混合模式OCR抽查间隔帧数，0=不抽查")
     args = ap.parse_args(argv)
+    if args.serve:
+        return serve(args.models_dir)
 
     box = [float(v) for v in args.box.split(",")]
     assert len(box) == 4, "--box 格式 x,y,w,h"
@@ -625,20 +752,21 @@ def main(argv=None):
         raise SystemExit("输入里没有可读的帧")
     first = cv2.imread(args.first_frame) if args.first_frame else frames[0][1]
 
-    rec = Recognizer(args.text or "?", box, first, models=models,
-                     use_v5=not args.no_v5,
-                     ocr_variants=tuple(args.ocr_variants.split(",")),
-                     det_limit=args.det_limit,
-                     technique=args.technique, ocr_passes=args.ocr_passes,
-                     spot_check_every=args.spot_check_every)
     if args.first_frame_ocr:
-        txt, conf = rec.first_frame_ocr(first)
+        eng = load_rec_engine(args.models_dir)
+        txt, conf = ocr_crop_text(eng, first, box)
         payload = {"first_frame_text": txt, "score": conf}
         if args.out:
             with open(args.out, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False)
         print(json.dumps(payload, ensure_ascii=False))
         return 0
+    rec = Recognizer(args.text or "?", box, first, models=models,
+                     use_v5=not args.no_v5,
+                     ocr_variants=tuple(args.ocr_variants.split(",")),
+                     det_limit=args.det_limit,
+                     technique=args.technique, ocr_passes=args.ocr_passes,
+                     spot_check_every=args.spot_check_every)
     if not args.text:
         raise SystemExit("需要 --text 目标水印文字（或先用 --first-frame-ocr 识别）")
 
@@ -659,18 +787,10 @@ def main(argv=None):
                            for c in cands],
         })
         print(f"帧 {idx}: {status} 候选 {len(cands)} "
-              f"最高分 {cands[0].score if cands else 0}")
-    summary = {
-        "total": len(results),
-        "normal": sum(r["status"] == "normal" for r in results),
-        "suspected": sum(r["status"] == "suspected" for r in results),
-        "unrecognized": sum(r["status"] == "unrecognized" for r in results),
-        "elapsed_sec": round(time.time() - t0, 1),
-        "avg_ms_per_frame": round((time.time() - t0) * 1000 / max(1, len(results)), 1),
-        "technique": args.technique,
-        "ocr_passes": args.ocr_passes,
-        "path_counts": rec.path_counts,
-    }
+              f"最高分 {cands[0].score if cands else 0}", flush=True)
+        if args.out and len(results) % 10 == 0:
+            _write_results(args, box, results, rec, t0)
+    summary = _summary(results, rec, t0, args)
     out = {"target_text": args.text, "first_box": box, "summary": summary,
            "frames": results}
     if args.out:
@@ -679,6 +799,30 @@ def main(argv=None):
         print(f"已写 {args.out}")
     print(json.dumps(summary, ensure_ascii=False))
     return 0
+
+
+def _summary(results, rec, t0, args):
+    return {
+        "total": len(results),
+        "normal": sum(r["status"] == "normal" for r in results),
+        "suspected": sum(r["status"] == "suspected" for r in results),
+        "unrecognized": sum(r["status"] == "unrecognized" for r in results),
+        "elapsed_sec": round(time.time() - t0, 1),
+        "avg_ms_per_frame": round(sum(r["elapsed_ms"] for r in results) / max(1, len(results)), 1),
+        "max_ms_per_frame": round(max((r["elapsed_ms"] for r in results), default=0), 1),
+        "technique": args.technique,
+        "ocr_passes": args.ocr_passes,
+        "path_counts": rec.path_counts,
+    }
+
+
+def _write_results(args, box, results, rec, t0):
+    out = {"target_text": args.text, "first_box": box,
+           "summary": _summary(results, rec, t0, args), "frames": results}
+    tmp = args.out + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False)
+    os.replace(tmp, args.out)
 
 
 if __name__ == "__main__":

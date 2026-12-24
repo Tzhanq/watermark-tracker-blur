@@ -10,7 +10,7 @@ use crate::core::frame::Rect as ImgRect;
 use crate::io::ffmpeg::{extract_frame, find_ffmpeg, probe, VideoInfo};
 use crate::io::pipeline::{export_with_boxes, ExportOptions, ExportReport, ProcessError};
 use crate::io::ffmpeg::{BitrateMode, VideoCodec};
-use crate::io::recognize::{first_frame_ocr, recognize_video_with_options, RecognitionResult};
+use crate::io::recognize::{first_frame_ocr, recognize_video_with_options, warmup_ocr, RecognitionResult};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -256,6 +256,7 @@ impl Default for App {
             last_window_rect: None,
             screenshot_path: std::env::var("WATERMARK_UI_SCREENSHOT").ok(),
         };
+        warmup_ocr();
         if std::env::var("WATERMARK_UI_THEME").as_deref() == Ok("light") {
             app.dark = false;
         }
@@ -565,6 +566,37 @@ impl App {
         }
     }
 
+    fn clear_video(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.input_name.clear();
+        self.input_path = None;
+        self.video_meta.clear();
+        self.info = None;
+        self.text.clear();
+        self.first_frame_hint.clear();
+        self.output_name.clear();
+        self.total_frames = 0;
+        self.duration = 0.0;
+        self.current_frame = 0;
+        self.frames.clear();
+        self.selected = None;
+        self.delete_all_fp = false;
+        self.removed_fp.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.demo = false;
+        self.demo_summary = None;
+        self.phase = Phase::Idle;
+        self.phase_started = None;
+        self.playing = false;
+        self.zoom = 1.0;
+        self.pan = egui::Vec2::ZERO;
+        self.texture = None;
+        self.preview_rgb = None;
+        self.loaded_frame = None;
+        self.status = "已清除视频，可重新选择或拖入。".to_string();
+    }
+
     fn start_recognition(&mut self) {
         if self.text.trim().is_empty() {
             self.status = "请先填写水印文字（或点「首帧识别」）。".to_string();
@@ -586,7 +618,7 @@ impl App {
         let text = self.text.trim().to_string();
         let total_hint = self.total_frames;
         let technique = ["hybrid", "template", "ocr"][self.technique_idx.min(2)].to_string();
-        let ocr_passes = [1u32, 3, 5][self.passes_idx.min(2)];
+        let ocr_passes = if self.technique_idx == 1 { 0 } else { [1u32, 3, 5][self.passes_idx.min(2)] };
         std::thread::spawn(move || {
             let sp = shared.clone();
             let progress = move |done: usize, total: usize| {
@@ -911,7 +943,12 @@ pub fn run() -> Result<(), String> {
         .with_inner_size([DESIGN_W * 0.8, DESIGN_H * 0.8])
         .with_min_inner_size([1100.0, 620.0])
         .with_title("视频水印跟踪区域模糊 v2");
-    if let Some(rect) = load_window_rect() {
+    if let Ok(size) = std::env::var("WATERMARK_WINDOW_SIZE") {
+        let nums: Vec<f32> = size.split('x').filter_map(|v| v.parse().ok()).collect();
+        if nums.len() == 2 {
+            viewport = viewport.with_inner_size([nums[0], nums[1]]);
+        }
+    } else if let Some(rect) = load_window_rect() {
         viewport = viewport
             .with_inner_size([rect.width(), rect.height()])
             .with_position([rect.left(), rect.top()]);
@@ -962,24 +999,29 @@ fn install_cjk_font(ctx: &egui::Context) {
 // ---------- 布局变换（设计坐标 1720x940 -> 窗口坐标） ----------
 #[derive(Clone, Copy)]
 struct Layout {
-    scale: f32,
+    sx: f32,
+    sy: f32,
     offset: egui::Vec2,
 }
 impl Layout {
+    // 横纵分别缩放填满窗口：任意窗口大小无黑边；文字按较小比例防溢出
     fn r(&self, x: f32, y: f32, x2: f32, y2: f32) -> egui::Rect {
         egui::Rect::from_min_max(
-            egui::pos2(x * self.scale + self.offset.x, y * self.scale + self.offset.y),
-            egui::pos2(x2 * self.scale + self.offset.x, y2 * self.scale + self.offset.y),
+            egui::pos2(x * self.sx + self.offset.x, y * self.sy + self.offset.y),
+            egui::pos2(x2 * self.sx + self.offset.x, y2 * self.sy + self.offset.y),
         )
     }
     fn p(&self, x: f32, y: f32) -> egui::Pos2 {
-        egui::pos2(x * self.scale + self.offset.x, y * self.scale + self.offset.y)
+        egui::pos2(x * self.sx + self.offset.x, y * self.sy + self.offset.y)
     }
     fn f(&self, size: f32) -> egui::FontId {
-        egui::FontId::proportional(size * self.scale)
+        egui::FontId::proportional(size * self.sx.min(self.sy))
     }
     fn v(&self, v: f32) -> f32 {
-        v * self.scale
+        v * self.sx.min(self.sy)
+    }
+    fn scale(&self) -> f32 {
+        self.sx.min(self.sy)
     }
 }
 
@@ -1198,12 +1240,12 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(pal.bg))
             .show(ctx, |ui| {
                 let avail = ui.max_rect();
-                let scale = (avail.width() / DESIGN_W).min(avail.height() / DESIGN_H);
-                let offset = egui::vec2(
-                    avail.left() + (avail.width() - DESIGN_W * scale) / 2.0,
-                    avail.top() + (avail.height() - DESIGN_H * scale) / 2.0,
-                );
-                let l = Layout { scale, offset };
+                ui.painter().rect_filled(avail, 0.0, pal.bg);
+                let l = Layout {
+                    sx: avail.width() / DESIGN_W,
+                    sy: avail.height() / DESIGN_H,
+                    offset: avail.min.to_vec2(),
+                };
                 let painter = ui.painter().clone();
 
                 // ---- 标题栏 ----
@@ -1250,15 +1292,27 @@ impl App {
         rect: egui::Rect,
         value: &str,
     ) -> bool {
+        self.dropdown_enabled(ui, l, pal, id, rect, value, true)
+    }
+    fn dropdown_enabled(
+        &self,
+        ui: &mut egui::Ui,
+        l: Layout,
+        pal: &Palette,
+        id: usize,
+        rect: egui::Rect,
+        value: &str,
+        enabled: bool,
+    ) -> bool {
         let painter = ui.painter();
-        painter.rect_filled(rect, l.v(5.0), pal.input_bg);
+        painter.rect_filled(rect, l.v(5.0), if enabled { pal.input_bg } else { pal.btn.gamma_multiply(0.5) });
         painter.rect_stroke(rect, l.v(5.0), egui::Stroke::new(1.0_f32, pal.panel_border), egui::StrokeKind::Inside);
         painter.text(
             egui::pos2(rect.left() + l.v(10.0), rect.center().y),
             egui::Align2::LEFT_CENTER,
             value,
             l.f(13.0),
-            pal.text,
+            if enabled { pal.text } else { pal.muted },
         );
         let cx = rect.right() - l.v(16.0);
         let cy = rect.center().y;
@@ -1271,7 +1325,7 @@ impl App {
             pal.muted,
             egui::Stroke::NONE,
         ));
-        ui.interact(rect, egui::Id::new(("dropdown", id)), egui::Sense::click()).clicked()
+        enabled && ui.interact(rect, egui::Id::new(("dropdown", id)), egui::Sense::click()).clicked()
     }
 
     fn draw_dropdown_overlay(&mut self, ui: &mut egui::Ui, l: Layout, pal: &Palette) {
@@ -1331,10 +1385,13 @@ impl App {
         if name != self.input_name {
             self.input_name = name;
         }
-        if self.button(ui, l, "pick", l.r(36.0, 158.0, 180.0, 194.0), "选择视频", pal.btn, pal.btn_text, 15.0, true) {
+        if self.button(ui, l, "pick", l.r(36.0, 158.0, 150.0, 194.0), "选择视频", pal.btn, pal.btn_text, 15.0, true) {
             self.pick_video();
         }
-        text(&painter, l, 196.0, 166.0, &self.video_meta.clone(), 13.0, pal.muted);
+        if self.button(ui, l, "clear_video", l.r(158.0, 158.0, 242.0, 194.0), "清除视频", pal.btn, pal.btn_text, 15.0, self.input_path.is_some()) {
+            self.clear_video();
+        }
+        text(&painter, l, 250.0, 166.0, &self.video_meta.clone(), 13.0, pal.muted);
 
         text(&painter, l, 36.0, 208.0, "水印文字（首帧自动识别，可修改）", 15.0, pal.text);
         let mut txt = self.text.clone();
@@ -1359,7 +1416,9 @@ impl App {
             self.open_dropdown = if self.open_dropdown == Some(0) { None } else { Some(0) };
         }
         let passes = ["1 遍", "3 遍", "5 遍"];
-        if self.dropdown(ui, l, pal, 1, l.r(244.0, 318.0, 336.0, 352.0), passes[self.passes_idx.min(2)]) {
+        let pure_template = self.technique_idx == 1;
+        let passes_value = if pure_template { "0 遍（关闭）" } else { passes[self.passes_idx.min(2)] };
+        if self.dropdown_enabled(ui, l, pal, 1, l.r(244.0, 318.0, 336.0, 352.0), passes_value, !pure_template) {
             self.open_dropdown = if self.open_dropdown == Some(1) { None } else { Some(1) };
         }
 
@@ -1407,8 +1466,12 @@ impl App {
 
         let busy = matches!(self.phase, Phase::Recognizing | Phase::Exporting);
         let start_label = if self.phase == Phase::Recognizing { "识别中…" } else { "开始识别" };
-        if self.button(ui, l, "start", l.r(36.0, 714.0, 336.0, 758.0), start_label, pal.green, pal.green_text, 17.0, !busy) {
+        if self.button(ui, l, "start", l.r(36.0, 714.0, 232.0, 758.0), start_label, pal.green, pal.green_text, 17.0, !busy) {
             self.start_recognition();
+        }
+        if self.button(ui, l, "stop_rec", l.r(244.0, 714.0, 336.0, 758.0), "终止识别", pal.red, pal.green_text, 15.0, self.phase == Phase::Recognizing) {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.status = "正在终止识别，已识别帧将保留…".to_string();
         }
         let (_, _, unrec) = self.summary();
         let export_enabled = !busy && (unrec == 0 || self.direct_export);
@@ -1455,7 +1518,7 @@ impl App {
         let fit = (area.width() / vw).min(area.height() / vh);
         let base_size = egui::vec2(vw * fit, vh * fit);
         let size = base_size * self.zoom;
-        let center = area.center() + self.pan * l.scale;
+        let center = area.center() + self.pan * l.scale();
         egui::Rect::from_center_size(center, size)
     }
 
@@ -1464,6 +1527,9 @@ impl App {
         panel(&painter, l, l.r(372.0, 68.0, 1336.0, 744.0), pal);
         let area = l.r(388.0, 84.0, 1320.0, 728.0);
         let disp = self.display_rect(l);
+        if ui.rect_contains_pointer(area) {
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
         let clip = painter.with_clip_rect(area);
 
         // ---- 画面 ----
@@ -1554,7 +1620,7 @@ impl App {
                     }
                     // 模糊参数实时预览：边距/羽化/圆角以半透明层示意（调滑杆时可见）
                     if ctx.input(|i| i.pointer.any_down()) && self.zoom <= 1.01 {
-                        let pad = self.padding * l.scale;
+                        let pad = self.padding * l.scale();
                         let blur_rect = r.expand(pad);
                         clip.rect_filled(
                             blur_rect,
@@ -1629,7 +1695,7 @@ impl App {
                             new_disp.left() + before.x * new_disp.width(),
                             new_disp.top() + before.y * new_disp.height(),
                         );
-                        self.pan += (pos - cur) / l.scale;
+                        self.pan += (pos - cur) / l.scale();
                     }
                 }
             }
@@ -1677,12 +1743,12 @@ impl App {
         // 平移：中键拖 / Alt+左键拖 / 右键空白拖
         if mid_down || alt {
             if resp.dragged() {
-                self.pan += resp.drag_delta() / l.scale;
+                self.pan += resp.drag_delta() / l.scale();
             }
         } else if let Some(prev) = self.pan_drag {
             if let Some(pos) = pointer {
                 if ctx.input(|i| i.pointer.button_down(egui::PointerButton::Secondary)) {
-                    self.pan += (pos - prev) / l.scale;
+                    self.pan += (pos - prev) / l.scale();
                     self.pan_drag = Some(pos);
                 }
             }
