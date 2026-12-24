@@ -184,9 +184,9 @@ jobs:
         run: |
           Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
           Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
-          $env:PYTHONUTF8 = "1"
-          & "$env:PKG_DIR\python\python.exe" -X utf8 -c "import rapidocr, cv2, onnxruntime, numpy, PIL; print('imports ok')"
-          & "$env:PKG_DIR\python\python.exe" -X utf8 "$env:PKG_DIR\recognition\recognize.py" --help | Select-Object -First 3
+          chcp 65001 | Out-Null
+          & "$env:PKG_DIR\python\python.exe" -c "import rapidocr, cv2, onnxruntime, numpy, PIL; print('imports ok')"
+          & "$env:PKG_DIR\python\python.exe" "$env:PKG_DIR\recognition\recognize.py" --help | Select-Object -First 3
 
       # 用 Python zipfile 打包：文件名带 UTF-8 标志（flag 0x800），
       # 避免中文文件名在 WinRAR/资源管理器里乱码。
@@ -205,9 +205,10 @@ jobs:
                       z.write(p, p)
                       count += 1
           z = zipfile.ZipFile(out)
-          print(z.infolist()[0].filename, hex(z.infolist()[0].flag_bits))
+          print("first entry flag", hex(z.infolist()[0].flag_bits))
           print(f"{count} files, {os.path.getsize(out)} bytes")
           "@ | Set-Content -Path make_zip.py -Encoding utf8
+          chcp 65001 | Out-Null
           python make_zip.py
 
       - name: Upload single zip to Release and remove old split assets
