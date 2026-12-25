@@ -1,6 +1,6 @@
 [package]
 name = "watermark-tracker-blur"
-version = "0.1.0"
+version = "2.7.0"
 edition = "2021"
 description = "视频水印跟踪区域模糊：固定文字水印逐字跟踪（移动/跳变/半透明/单字反推），区域模糊导出"
 
