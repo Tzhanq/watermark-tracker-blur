@@ -108,16 +108,25 @@ pub enum BitrateMode {
 
 impl BitrateMode {
     pub fn fixed_quality() -> Self {
-        BitrateMode::FixedQuality { crf: 18 }
+        BitrateMode::FixedQuality { crf: 14 }
     }
 }
 
 /// 编码选项：编码器 + 码率模式。默认 H.264 + 跟随源动态 VBR。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct EncodeOptions {
     pub codec: VideoCodec,
     pub bitrate: BitrateMode,
+    /// 只导出 AB 段时音频裁剪 (起始秒, 时长秒)；None=全片音频
+    pub audio_trim: Option<(f64, f64)>,
 }
+impl EncodeOptions {
+    pub fn new(codec: VideoCodec, bitrate: BitrateMode) -> Self { Self { codec, bitrate, audio_trim: None } }
+}
+/// 保画质目标码率：源平均码率的 2 倍（重编码同码率必糊，必须给足余量）
+pub fn quality_target_bps(source_bps: u64) -> u64 { source_bps.saturating_mul(2) }
+/// 奇数像素 +1 变偶数（不裁不缩）
+pub fn even_dim(v: u32) -> u32 { v + (v % 2) }
 
 /// 用 `ffmpeg -i` 解析 stderr（不依赖 ffprobe）。
 pub fn probe(ffmpeg: &Path, input: &Path) -> Result<VideoInfo, String> {
@@ -414,7 +423,7 @@ impl Encoder {
             input,
             output,
             info,
-            EncodeOptions { codec: VideoCodec::H264, bitrate },
+            EncodeOptions::new(VideoCodec::H264, bitrate),
         )
     }
 
@@ -438,9 +447,8 @@ impl Encoder {
             .arg("-r")
             .arg(&info.fps_str)
             .arg("-i")
-            .arg("-")
-            .arg("-i")
-            .arg(input)
+            .arg("-");
+        cmd.arg("-i").arg(input)
             .args(["-map", "0:v:0"]);
         if info.has_audio {
             cmd.args(["-map", "1:a:0"]);
@@ -452,25 +460,23 @@ impl Encoder {
                 .unwrap_or_default();
             let codec = info.audio_codec.as_deref().unwrap_or("");
             let mp4_compatible = matches!(codec, "aac" | "mp3" | "ac3" | "eac3" | "alac");
-            if ext == "mkv" || mp4_compatible {
+            if let Some((start, dur)) = options.audio_trim {
+                // AB段音频精确裁剪：atrim+重编码AAC（copy裁不准且会卡管道）
+                cmd.arg("-af").arg(format!("atrim=start={start:.3}:end={:.3},asetpts=PTS-STARTPTS", start + dur));
+                cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+            } else if ext == "mkv" || mp4_compatible {
                 cmd.args(["-c:a", "copy"]);
             } else {
                 cmd.args(["-c:a", "aac", "-b:a", "192k"]);
             }
         }
-        // 奇数宽/高：yuv420p 要求偶数，改用 yuv444p 保原分辨率
-        // （代价：High 4:4:4 Predictive，部分硬件/播放器兼容性差，已在报告说明）。
-        // 偶数尺寸正常 yuv420p。RGB 管道转 YUV 明确 bt709，避免按 bt601 解偏色。
-        let pix_fmt = if info.width % 2 == 1 || info.height % 2 == 1 {
-            "yuv444p"
-        } else {
-            "yuv420p"
-        };
+        // 奇数宽/高 +1 像素补偶数（右/下补边，不裁不缩），统一 yuv420p 兼容
+        let (ow, oh) = (even_dim(info.width), even_dim(info.height));
         cmd.arg("-vf")
             .arg(format!(
-                "scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format={pix_fmt}"
+                "pad={ow}:{oh}:0:0,scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format=yuv420p"
             ))
-            .args(["-c:v", options.codec.encoder_name(), "-preset", "medium"]);
+            .args(["-c:v", options.codec.encoder_name(), "-preset", "slow"]);
         if options.codec == VideoCodec::H265 {
             // libx265 默认往 stderr 打编码日志，压到 error 保持管道干净
             cmd.args(["-x265-params", "log-level=error"]);
@@ -485,16 +491,17 @@ impl Encoder {
         match options.bitrate {
             BitrateMode::FollowSource => match info.video_bitrate_bps {
                 Some(bps) if bps >= 10_000 => {
+                    let target = quality_target_bps(bps);
                     cmd.arg("-b:v")
-                        .arg(bps.to_string())
+                        .arg(target.to_string())
                         .arg("-maxrate")
-                        .arg(((bps as f64 * 1.5) as u64).to_string())
+                        .arg(((target as f64 * 1.5) as u64).to_string())
                         .arg("-bufsize")
-                        .arg((bps * 2).to_string());
+                        .arg((target * 2).to_string());
                 }
                 // 源码率探不到：退回固定质量 CRF18
                 _ => {
-                    cmd.args(["-crf", "18"]);
+                    cmd.args(["-crf", "14"]);
                 }
             },
             BitrateMode::FixedQuality { crf } => {
@@ -512,7 +519,8 @@ impl Encoder {
                 "tv",
             ])
             .arg("-r")
-            .arg(&info.fps_str);
+            .arg(&info.fps_str)
+            .arg("-shortest");
         if output
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase() == "mp4")
@@ -582,6 +590,8 @@ mod bitrate_tests {
         assert_eq!(o.codec, VideoCodec::H264);
         assert_eq!(o.bitrate, BitrateMode::FollowSource);
         assert_eq!(VideoCodec::H265.encoder_name(), "libx265");
-        assert_eq!(BitrateMode::fixed_quality(), BitrateMode::FixedQuality { crf: 18 });
+        assert_eq!(BitrateMode::fixed_quality(), BitrateMode::FixedQuality { crf: 14 });
+        assert_eq!(quality_target_bps(1_000_000), 2_000_000);
+        assert_eq!((even_dim(641), even_dim(361), even_dim(640)), (642, 362, 640));
     }
 }

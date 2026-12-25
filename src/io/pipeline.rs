@@ -378,6 +378,8 @@ pub struct ExportOptions {
     pub codec: VideoCodec,
     /// 码率模式下拉：跟随源动态 VBR（默认）/ 固定质量 CRF
     pub bitrate: BitrateMode,
+    pub ab_range: Option<(u64, u64)>,
+    pub export_ab_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -393,6 +395,14 @@ pub struct ExportReport {
     pub bitrate: BitrateMode,
 }
 
+/// 尾帧框：解码帧数多于识别帧数时（最后一秒），沿用最后一个非空框，
+/// 不许尾巴没模糊。区间内/外由调用方先判。
+pub fn boxes_for_frame(frame_boxes: &[Vec<Rect>], idx: u64) -> Option<&Vec<Rect>> {
+    match frame_boxes.get(idx as usize) {
+        Some(b) => Some(b),
+        None => frame_boxes.iter().rev().find(|b| !b.is_empty()),
+    }
+}
 fn validate_io(input: &Path, output: &Path) -> Result<(), String> {
     if !input.exists() {
         return Err(format!("输入文件不存在：{}", input.display()));
@@ -435,28 +445,40 @@ pub fn export_with_boxes(
     let ffmpeg = find_ffmpeg().map_err(err)?;
     let info = probe(&ffmpeg, &opts.input).map_err(err)?;
     let target = match opts.bitrate {
-        BitrateMode::FollowSource => info.video_bitrate_bps,
+        BitrateMode::FollowSource => info.video_bitrate_bps.map(crate::io::ffmpeg::quality_target_bps),
         BitrateMode::FixedQuality { .. } => None,
     };
+    let ab = opts.ab_range.map(|(a, b)| (a.min(b), a.max(b)));
+    let audio_trim = if opts.export_ab_only {
+        ab.map(|(a, b)| (a as f64 / info.fps.max(1.0), (b + 1 - a) as f64 / info.fps.max(1.0)))
+    } else { None };
     let mut decoder = Decoder::spawn(&ffmpeg, &opts.input, &info).map_err(err)?;
     let mut encoder = Encoder::spawn_with_options(
         &ffmpeg,
         &opts.input,
         &opts.output,
         &info,
-        EncodeOptions { codec: opts.codec, bitrate: opts.bitrate },
+        { let mut e = EncodeOptions::new(opts.codec, opts.bitrate); e.audio_trim = audio_trim; e },
     )
     .map_err(err)?;
-    let estimated = info.estimated_frames().max(1);
+    let estimated = if opts.export_ab_only { ab.map(|(a,b)| b+1-a).unwrap_or(info.estimated_frames()) } else { info.estimated_frames() }.max(1);
     let mut frame_index: u64 = 0;
     let mut blurred_frames: u64 = 0;
+    let mut written_frames: u64 = 0;
     let mut cancelled = false;
     while let Some(mut frame) = decoder.next_frame() {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
             break;
         }
-        if let Some(boxes) = opts.frame_boxes.get(frame_index as usize) {
+        let in_ab = ab.map(|(a, b)| frame_index >= a && frame_index <= b).unwrap_or(true);
+        if opts.export_ab_only && ab.is_some() && !in_ab {
+            frame_index += 1;
+            if ab.map(|(_, b)| frame_index > b).unwrap_or(false) { break; }
+            continue;
+        }
+        if in_ab {
+          if let Some(boxes) = boxes_for_frame(&opts.frame_boxes, frame_index) {
             if !boxes.is_empty() {
                 crate::core::blur::blur_rects_styled(
                     &mut frame,
@@ -468,6 +490,7 @@ pub fn export_with_boxes(
                 );
                 blurred_frames += 1;
             }
+          }
         }
         if let Err(e) = encoder.write_frame(&frame) {
             decoder.kill();
@@ -476,7 +499,8 @@ pub fn export_with_boxes(
             return Err(err(e));
         }
         frame_index += 1;
-        progress(frame_index, estimated);
+        written_frames += 1;
+        progress(if opts.export_ab_only { frame_index.saturating_sub(ab.map(|(a,_)|a).unwrap_or(0)) } else { frame_index }, estimated);
     }
     if cancelled {
         decoder.kill();
@@ -489,17 +513,30 @@ pub fn export_with_boxes(
         let _ = std::fs::remove_file(&opts.output);
         return Err(err(e));
     }
-    if frame_index == 0 {
+    if written_frames == 0 {
         let _ = std::fs::remove_file(&opts.output);
         return Err(err("没有解码到任何画面帧，文件可能已损坏".to_string()));
     }
     Ok(ExportReport {
         info,
-        total_frames: frame_index,
+        total_frames: written_frames,
         blurred_frames,
         output: opts.output.clone(),
         target_bitrate_bps: target,
         codec: opts.codec,
         bitrate: opts.bitrate,
     })
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+    #[test]
+    fn boxes_for_frame_tail_reuses_last() {
+        let boxes = vec![vec![Rect::new(1.0,2.0,3.0,4.0)], vec![]];
+        assert_eq!(boxes_for_frame(&boxes, 0).unwrap().len(), 1);
+        assert_eq!(boxes_for_frame(&boxes, 1).unwrap().len(), 0);
+        // 解码比识别多出尾帧：沿用最后非空框，最后一秒也模糊
+        assert_eq!(boxes_for_frame(&boxes, 99).unwrap()[0].x, 1.0);
+    }
 }
