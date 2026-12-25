@@ -12,8 +12,9 @@ permissions:
 env:
   PKG_DIR: 视频水印跟踪区域模糊-v2便携包
   # GitHub Release 附件名会剥离中文，zip 文件名用英文，包内文件夹仍是中文
-  ZIP_NAME: watermark-tracker-blur-v2.7.3-portable.zip
-  RELEASE_TAG: v2.7.3
+  ZIP_NAME: watermark-tracker-blur-v2.7.4-portable.zip
+  RELEASE_TAG: v2.7.4
+  SETUP_NAME: watermark-tracker-blur-v2.7.4-setup-x64.exe
 
 jobs:
   build-and-release:
@@ -130,6 +131,16 @@ jobs:
           }
           & "$env:PKG_DIR\ffmpeg.exe" -version | Select-Object -First 1
 
+      # small 模型在仓库里（区域/整坨快速读字用），之前漏拷进包，这次补上并核对
+      - name: Copy small OCR models from repo
+        shell: pwsh
+        run: |
+          foreach ($m in @("PP-OCRv6_det_small.onnx", "PP-OCRv6_rec_small.onnx")) {
+            Copy-Item "v2-recognition\models\$m" "$env:PKG_DIR\recognition\models\$m"
+            Write-Host "$m $((Get-Item "$env:PKG_DIR\recognition\models\$m").Length) bytes"
+          }
+          Get-ChildItem "$env:PKG_DIR\recognition\models" | Select-Object Name, Length
+
       - name: Copy recognition script, usage notes and licenses
         shell: pwsh
         run: |
@@ -137,7 +148,7 @@ jobs:
           Copy-Item "LICENSE" "$env:PKG_DIR\LICENSE-MIT.txt"
           Copy-Item "tools\GPLv3.txt" "$env:PKG_DIR\FFmpeg许可-GPLv3.txt"
           @"
-          视频水印跟踪区域模糊 v2（便携包，解压即用，不安装、不写注册表）
+          视频水印跟踪区域模糊 v2.7.4（便携包解压即用；另有 64 位安装包，装到当前用户目录，不用管理员权限）
 
           本软件按个人实际需求定制开发，追求极致的识别准确率，不计体积、不做精简。
           软件体积较大，是因为内置了多个大模型和完整的运行环境（Python、识别模型、
@@ -211,13 +222,36 @@ jobs:
           chcp 65001 | Out-Null
           python make_zip.py
 
-      - name: Upload single zip to Release and remove old split assets
+      # 64 位安装包（Inno Setup）：与便携包同一份文件，只多安装/卸载/快捷方式。
+      # 不出 32 位：onnxruntime、OpenCV 均无 Windows 32 位版，装上识别也用不了。
+      - name: Build 64-bit installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          Write-Host "ISCC: $iscc"
+          try {
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Unofficial/ChineseSimplified.isl" -OutFile ChineseSimplified.isl
+          } catch {
+            Write-Host "ChineseSimplified.isl download failed, installer UI falls back to English"
+            (Get-Content installer.iss -Raw) -replace 'Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"', 'Name: "english"; MessagesFile: "compiler:Default.isl"' |
+              Set-Content installer.iss -Encoding utf8
+          }
+          & $iscc "/DMyAppVersion=2.7.4" "/DPkgDir=$env:PKG_DIR" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
+          Get-Item $env:SETUP_NAME | Select-Object Name, Length
+
+      - name: Upload portable zip and installer to Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view $env:RELEASE_TAG 2>$null; if ($LASTEXITCODE -ne 0) { gh release create $env:RELEASE_TAG --title "视频水印跟踪区域模糊 v2.7.3 便携包" --notes "默认混合识别：模板定位+OCR纠偏，平均每帧不超过0.1秒。下载zip解压，打开文件夹里的exe即可使用，不用安装、不用另外下载依赖。个人需求定制、不做精简。Windows 64位。" }
-          gh release upload $env:RELEASE_TAG $env:ZIP_NAME --clobber
+          gh release view $env:RELEASE_TAG 2>$null; if ($LASTEXITCODE -ne 0) { gh release create $env:RELEASE_TAG --title "视频水印跟踪区域模糊 v2.7.4" --notes "Windows 64 位便携包与安装包，二选一下载。个人需求定制，体积大是为识别效果，不做精简。`n`n### 1. 新增功能`n1. 新增 64 位安装包，安装到当前用户目录，不用管理员权限，带桌面快捷方式和卸载。`n2. 新增深绿色软件图标，exe、窗口、任务栏、项目首页统一。`n`n### 2. 优化`n1. 便携包与安装包为同一份程序文件，功能完全一致。`n2. 安装版记住上次识别模式，日志写不了时自动退回临时目录。`n`n### 3. 修复问题`n1. 修复便携包漏带 small 识别模型的问题。`n2. 说明：不出 32 位版，识别依赖 onnxruntime、OpenCV 均无 Windows 32 位版，装上也用不了。" }
+          gh release upload $env:RELEASE_TAG $env:ZIP_NAME $env:SETUP_NAME --clobber
           # 删除旧分卷附件（不存在就跳过），只保留单个完整 zip
           $assets = gh release view $env:RELEASE_TAG --json assets --jq ".assets[].name"
           foreach ($name in $assets) {
