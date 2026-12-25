@@ -1,4 +1,4 @@
-# Video Watermark Tracking Blur
+<h1 align="center">Video Watermark Tracking Blur</h1>
 
 <p align="center"><a href="README.md">中文</a> &nbsp;|&nbsp; <b>English</b></p>
 

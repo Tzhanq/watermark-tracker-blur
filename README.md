@@ -1,4 +1,4 @@
-# 视频水印跟踪区域模糊
+<h1 align="center">视频水印跟踪区域模糊</h1>
 
 <p align="center"><b>中文</b> &nbsp;|&nbsp; <a href="README.en.md">English</a></p>
 
