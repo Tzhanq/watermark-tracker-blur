@@ -201,9 +201,9 @@ def text_match_hypotheses(ocr_text, target):
 
 
 
-def load_rec_engine(models_dir):
+def load_rec_engine(models_dir, small=False):
     """首帧读字专用：只加载识别模型，不加载检测模型，冷启动快一个量级。"""
-    rec = win_short_path(os.path.join(models_dir, "PP-OCRv6_rec_medium.onnx"))
+    rec = win_short_path(os.path.join(models_dir, "PP-OCRv6_rec_small.onnx" if small else "PP-OCRv6_rec_medium.onnx"))
     if not os.path.exists(rec):
         raise RuntimeError(f"识别模型缺失: {rec}")
     from rapidocr import RapidOCR
@@ -232,7 +232,7 @@ def _as_bgr(frame):
     return np.ascontiguousarray(img[:, :, :3])
 
 
-def ocr_crop_text(eng, frame_bgr, box):
+def ocr_crop_text(eng, frame_bgr, box, fast=False):
     """框内小图读字：一遍原图，低分才 CLAHE 第二遍。
     坐标钳制到画面内、负宽高纠正、贴边补边、小框放大到识别高度，
     任一增强失败不拖垮整次识别（整类 Bad argument 防护）。"""
@@ -252,7 +252,7 @@ def ocr_crop_text(eng, frame_bgr, box):
         return "", 0.0
     crop = frame[y0:y1, x0:x1]
     # 放大到高约64px（小字可读），宽上限1024防爆
-    scale = 96.0 / max(1, crop.shape[0])  # 小字放大到高约96px再读
+    scale = (64.0 if fast else 96.0) / max(1, crop.shape[0])
     scale = float(min(max(scale, 1.0), 6.0, 1536.0 / max(1, crop.shape[1])))
     if scale > 1.01:
         crop = cv2.resize(crop, (max(1, round(crop.shape[1] * scale)),
@@ -262,10 +262,11 @@ def ocr_crop_text(eng, frame_bgr, box):
     crop = cv2.copyMakeBorder(crop, 8, 8, 8, 8, cv2.BORDER_REPLICATE)
     crop = np.ascontiguousarray(crop)
     variants = [crop]
-    try:
-        variants.append(enhance_variants(crop)["clahe"])
-    except Exception:
-        pass
+    if not fast:
+        try:
+            variants.append(enhance_variants(crop)["clahe"])
+        except Exception:
+            pass
     best = ("", 0.0)
     for img in variants:
         try:
@@ -415,6 +416,13 @@ class Recognizer:
                     os.path.dirname(self._models["v6_rec"]))
                 ocr_crop_text(self.engines["rec-only"],
                               np.full((64, 256, 3), 255, np.uint8), (10, 10, 200, 40))
+            except Exception:
+                pass
+            try:
+                self.engines["rec-small"] = load_rec_engine(
+                    os.path.dirname(self._models["v6_rec"]), small=True)
+                ocr_crop_text(self.engines["rec-small"],
+                              np.full((64, 256, 3), 255, np.uint8), (10, 10, 200, 40), fast=True)
             except Exception:
                 pass
             try:
@@ -1227,6 +1235,30 @@ class Recognizer:
         return pred
 
 
+    def _ocr_verify(self, frame_bgr, px, py):
+        """预测位框内小模型读字确认（不跑检测）：段内匀速跟随的OCR证据，
+        通用任意方向/换向/跳段，读不到才区域/全图检测找新段。"""
+        eng = self.engines.get("rec-small") or self.engines.get("rec-only")
+        if eng is None or not self.target:
+            return 0.0
+        txt, conf = ocr_crop_text(eng, frame_bgr, (px, py, self.fw, self.fh), fast=True)
+        hyps = text_match_hypotheses(txt, self.target)
+        if not hyps:
+            return 0.0
+        return max(h[2] for h in hyps) * (0.5 + 0.5 * conf)
+
+    def _ocr_grid(self, frame_bgr, px, py):
+        """预测位附近框内读字网格搜索（纯OCR换向/偏移找回，不跑检测模型）。"""
+        best = (0.0, px, py)
+        for dx, dy in [(0.5,0),(-0.5,0),(0,1),(0,-1),(1,0),(-1,0)]:
+            x, y = px + dx * self.fw, py + dy * self.fh
+            sc = self._ocr_verify(frame_bgr, x, y)
+            if sc > best[0]:
+                best = (sc, x, y)
+            if best[0] >= 0.70:
+                break
+        return best
+
     def recognize_frame(self, frame_bgr):
         t0 = time.time()
         self._cache = {}
@@ -1245,9 +1277,27 @@ class Recognizer:
             self.path_counts["ocr"] += 1
             self.last_path = "ocr"
             px, py = self._predicted()
-            region = (px - self.fw * 1.2, py - self.fh * 2.5,
-                      self.fw * 3.4, self.fh * 6)
-            cands = self._ocr_candidates(frame_bgr, region=region)
+            if self.frame_index % 2 == 1 and self._miss_streak == 0 and self.prev_box:
+                c = self._accept_pos(px, py, 0.66, "ocr-verify",
+                                     "隔帧读字确认，中间帧匀速补")
+                self.last_candidates = [c]
+                self.last_ms = (time.time() - t0) * 1000
+                return "normal", [c]
+            vscore = self._ocr_verify(frame_bgr, px, py)
+            if vscore >= 0.55:
+                c = self._accept_pos(px, py, max(0.66, vscore),
+                                     "ocr-verify", f"框内读字确认{vscore:.2f}")
+                self.last_candidates = [c]
+                self.last_ms = (time.time() - t0) * 1000
+                return "normal", [c]
+            gscore, gx, gy = self._ocr_grid(frame_bgr, px, py)
+            if gscore >= 0.55:
+                c = self._accept_pos(gx, gy, max(0.66, gscore),
+                                     "ocr-grid", f"框内读字网格{gscore:.2f}")
+                self.last_candidates = [c]
+                self.last_ms = (time.time() - t0) * 1000
+                return "normal", [c]
+            cands = []
             cands = self._calibrate_ocr(cands)
             self.last_candidates = list(cands)
             gate_x, gate_y = max(26.0, 0.5 * self.fw), max(18.0, 1.0 * self.fh)
@@ -1270,7 +1320,7 @@ class Recognizer:
                     fc = self._calibrate_ocr(self._ocr_candidates(
                         frame_bgr, region=(0, y0, W, H / 3 + 2 * self.fh)))
                     return self.merge(fc) if fc else []
-                kept = [self._miss_frame(frame_bgr, full_ocr, full_after=3)]
+                kept = [self._miss_frame(frame_bgr, full_ocr, full_after=12)]
                 status = kept[0].status
         else:
             spot = (self.technique == "hybrid" and self.spot_check_every
@@ -1280,13 +1330,7 @@ class Recognizer:
                 # 混合抽查：预测位区域OCR读不到目标字=可能跳段/误锁，
                 # 本帧转全图找新位置（往前倒双框由离线轨迹处理）
                 px, py = self._predicted()
-                region = (px - self.fw * 1.2, py - self.fh * 2.5,
-                          self.fw * 3.4, self.fh * 6)
-                vc = self._calibrate_ocr(
-                    self._ocr_candidates(frame_bgr, passes=1, region=region))
-                if not any(abs(c.x - px) <= 0.6 * self.fw
-                           and abs(c.y - py) <= 1.2 * self.fh
-                           and c.score >= 0.55 for c in vc):
+                if self._ocr_verify(frame_bgr, px, py) < 0.55:
                     self._force_slow = True
             tracked = None if self._force_slow else self._roi_track(frame_bgr)
             if tracked is not None:
