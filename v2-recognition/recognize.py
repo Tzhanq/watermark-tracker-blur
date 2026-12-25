@@ -384,7 +384,29 @@ class Recognizer:
         self.last_candidates = []
         self.last_cut = False
         self._prev_small = None
+        self._miss_streak = 0
+        self._ocr_offset = None
+        self._pos_hist = []
+        self._glyph_kind = "strokepos"
         self.templates = self._build_templates(first_frame_bgr)
+        self._stroke_offset = (0.0, 0.0)
+        self._jump_hist = []
+        self._ocr_lock = threading.Lock()
+        try:
+            self._cache = {}
+            region = (self.fx - self.fw, self.fy - self.fh * 2, self.fw * 3, self.fh * 5)
+            cands = self._template_candidates(first_frame_bgr, names=("whole",),
+                        kinds=("strokepos", "strokeneg"), scales=(1.0,),
+                        region=region, max_peaks=3)
+            near = [c for c in cands if abs(c.x - self.fx) < 0.5 * self.fw
+                    and abs(c.y - self.fy) < 1.0 * self.fh]
+            if near:
+                b = max(near, key=lambda c: c.score)
+                ox, oy = self.fx - b.x, self.fy - b.y
+                if abs(ox) <= 0.25 * self.fw and abs(oy) <= 0.5 * self.fh:
+                    self._stroke_offset = (ox, oy)
+        except Exception:
+            pass
         if technique != "template":
             # 预加载+热身在初始化完成，不计入任何一帧（抽查首帧不再几十秒）
             eng = self._load_engine("ocr-v6")
@@ -393,6 +415,13 @@ class Recognizer:
                     os.path.dirname(self._models["v6_rec"]))
                 ocr_crop_text(self.engines["rec-only"],
                               np.full((64, 256, 3), 255, np.uint8), (10, 10, 200, 40))
+            except Exception:
+                pass
+            try:
+                reng = self._load_engine("ocr-v6-region")
+                if reng is not None:
+                    for _ in range(3):
+                        reng(np.full((192, 256, 3), 255, np.uint8))
             except Exception:
                 pass
             if ocr_passes >= 4:
@@ -408,18 +437,28 @@ class Recognizer:
             return self.engines[name]
         if name == "ocr-v5" and not self.use_v5:
             return None
-        det_key, rec_key = ("v6_det", "v6_rec") if name == "ocr-v6" else ("v5_det", "v5_rec")
+        det_key, rec_key = ("v6_det", "v6_rec") if name.startswith("ocr-v6") else ("v5_det", "v5_rec")
         det, rec = (win_short_path(self._models.get(det_key)),
                     win_short_path(self._models.get(rec_key)))
+        if name.endswith("-region") or name.endswith("-smallfull"):
+            # 区域OCR用small模型：medium每帧>0.3s，small区域检测约1/5耗时
+            d = os.path.dirname(self._models.get(det_key) or "")
+            sd = os.path.join(d, "PP-OCRv6_det_small.onnx")
+            sr = os.path.join(d, "PP-OCRv6_rec_small.onnx")
+            if os.path.exists(sd) and os.path.exists(sr):
+                det, rec = win_short_path(sd), win_short_path(sr)
         if not (det and rec and os.path.exists(det) and os.path.exists(rec)):
             self.log(f"[模型] {name} 模型文件缺失，跳过该层: {det}, {rec}")
             return None
         from rapidocr import RapidOCR
         self.engines[name] = RapidOCR(params={
+            "EngineConfig.onnxruntime.intra_op_num_threads": 2,
             "Det.model_path": det, "Rec.model_path": rec,
             "Global.use_cls": False, "Global.text_score": 0.05,
             "Global.log_level": "warning",
-            "Det.limit_side_len": self.det_limit, "Det.box_thresh": 0.3,
+            "Det.limit_side_len": 256 if name.endswith("-region") else 720 if name.endswith("-smallfull") else self.det_limit,
+            "Det.limit_type": "min" if name.endswith("-region") else "max",
+            "Det.box_thresh": 0.3,
             "Det.thresh": 0.2, "Det.unclip_ratio": 1.8,
         })
         self.log(f"[模型] {name}: {os.path.basename(det)} + {os.path.basename(rec)}")
@@ -541,6 +580,7 @@ class Recognizer:
                 fg = crop[g > 128]; bg = crop[g < 10]
                 if len(fg) and len(bg) and fg.mean() < bg.mean():
                     kind = "strokeneg"
+        self._glyph_kind = kind
         out = []
         for wfrac in (0.80, 0.88, 0.96):
             c = canvas(wfrac)
@@ -588,7 +628,7 @@ class Recognizer:
             if x2 > x1 and y2 > y1:
                 base = base[y1:y2, x1:x2]; ox, oy = x1, y1
         # 小字放大检测：框高<32不降采样（全图长边1440），区域图放大2倍
-        cap = 1440.0 if self.fh < 32 else 960.0
+        cap = 256.0 if region is not None else (1440.0 if self.fh < 32 else 720.0)
         ds = min(2.0 if region is not None and self.fh < 32 else 1.0, cap / max(base.shape[:2]))
         if ds != 1.0:
             base = cv2.resize(base, None, fx=ds, fy=ds,
@@ -604,13 +644,17 @@ class Recognizer:
             # 每帧0.3秒封顶：后续遍数只在预算内跑，第一遍结果已保留
             if pi > 0 and time.time() - t_start > 0.16:
                 break
-            eng = self._load_engine(eng_name)
+            eng = self._load_engine(
+                eng_name + "-region" if region is not None and eng_name == "ocr-v6"
+                else eng_name + "-smallfull" if region is None and eng_name == "ocr-v6"
+                else eng_name)
             if eng is None:
                 continue
             if True:
                 img = get_variant(var)
                 try:
-                    r = eng(img)
+                    with self._ocr_lock:
+                        r = eng(img)
                 except Exception as e:  # 单层失败不拖垮整帧
                     self.log(f"[警告] {eng_name}/{var} 失败: {e}")
                     continue
@@ -662,15 +706,10 @@ class Recognizer:
         small = cv2.resize(frame_bgr, None, fx=ds, fy=ds,
                            interpolation=cv2.INTER_AREA) if ds < 1.0 else frame_bgr
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        blur = cv2.GaussianBlur(gray, (0, 0), 3)
-        hp = cv2.addWeighted(gray, 2.0, blur, -1.0, 128)
-        gf = gray.astype(np.float32)
-        grad = cv2.magnitude(cv2.Sobel(gf, cv2.CV_32F, 1, 0, 3),
-                             cv2.Sobel(gf, cv2.CV_32F, 0, 1, 3))
-        grad = np.clip(grad, 0, 255).astype(np.uint8)
-        d = gray.astype(np.float32) - cv2.GaussianBlur(gray, (0, 0), 2).astype(np.float32)
-        strokepos = np.clip(d, 0, 255).astype(np.uint8)
-        strokeneg = np.clip(-d, 0, 255).astype(np.uint8)
+        hp = None; grad = None  # 懒算：ROI跟踪不用高通/梯度全图
+        blur = cv2.GaussianBlur(gray, (0, 0), 2)
+        strokepos = cv2.subtract(gray, blur)
+        strokeneg = cv2.subtract(blur, gray)
         self._cache["prep"] = (key, ds, gray, hp, grad, strokepos, strokeneg)
         return ds, gray, hp, grad, strokepos, strokeneg
 
@@ -683,8 +722,18 @@ class Recognizer:
             rx2 = min(W, int((region[0] + region[2]) * ds)); ry2 = min(H, int((region[1] + region[3]) * ds))
             if rx2 <= rx1 or ry2 <= ry1:
                 return []
-            gray = gray[ry1:ry2, rx1:rx2]; hp = hp[ry1:ry2, rx1:rx2]; grad = grad[ry1:ry2, rx1:rx2]; strokepos = strokepos[ry1:ry2, rx1:rx2]; strokeneg = strokeneg[ry1:ry2, rx1:rx2]
+            gray = gray[ry1:ry2, rx1:rx2]
+            hp = hp[ry1:ry2, rx1:rx2] if hp is not None else None
+            grad = grad[ry1:ry2, rx1:rx2] if grad is not None else None
+            strokepos = strokepos[ry1:ry2, rx1:rx2]; strokeneg = strokeneg[ry1:ry2, rx1:rx2]
             ox, oy = rx1 / ds, ry1 / ds
+        if hp is None and kinds and "highpass" in kinds:
+            hp = cv2.addWeighted(gray, 2.0, cv2.GaussianBlur(gray, (0, 0), 3), -1.0, 128)
+        if grad is None and kinds and "grad" in kinds:
+            gf = gray.astype(np.float32)
+            grad = np.clip(cv2.magnitude(cv2.Sobel(gf, cv2.CV_32F, 1, 0, 3),
+                                         cv2.Sobel(gf, cv2.CV_32F, 0, 1, 3)),
+                           0, 255).astype(np.uint8)
         imgs = {"gray": gray, "highpass": hp, "grad": grad, "strokepos": strokepos, "strokeneg": strokeneg}
         cands = []
         for t in self.templates:
@@ -692,7 +741,9 @@ class Recognizer:
                 continue
             if kinds is not None and t["kind"] not in kinds:
                 continue
-            img = imgs[t["kind"]]
+            img = imgs.get(t["kind"])
+            if img is None:
+                continue
             for scale in (scales if scales is not None else self.template_scales):
                 tw = max(4, int(round(t["img"].shape[1] * scale * ds)))
                 th = max(4, int(round(t["img"].shape[0] * scale * ds)))
@@ -717,6 +768,8 @@ class Recognizer:
                     full_x = ox + px - t["off_x"] * scale
                     full_y = oy + py - t["off_y"] * scale
                     score = float(peak)
+                    if t["kind"].startswith("stroke") and t["kind"] != getattr(self, "_glyph_kind", "strokepos"):
+                        score *= 0.88  # 反极性只兜底，防背景假峰压过真字
                     if t["name"].startswith("sub"):
                         score *= 0.65 if "stroke" in t["kind"] else 0.80
                     elif t["name"] == "char":
@@ -847,7 +900,12 @@ class Recognizer:
             elif c.source.startswith("template-"):
                 c.score = round(max(0.05, c.score - 0.45), 4)
             c.status = "normal" if c.score >= 0.62 else "suspected"
-        kept.sort(key=lambda c: -c.score)
+        def raw(c):
+            if "corr=" in (c.detail or ""):
+                try: return float(c.detail.split("corr=")[1].split()[0])
+                except Exception: pass
+            return c.score
+        kept.sort(key=lambda c: -raw(c))
         return kept
 
     def _slow_path(self, frame_bgr, with_ocr=True):
@@ -1007,6 +1065,168 @@ class Recognizer:
                 if abs(c.x - x) < 10 and abs(c.y - y) < 8]
         return max(near) if near else 0.0
 
+    def _predicted(self):
+        if self.prev_box:
+            return (self.prev_box[0] + self.velocity[0],
+                    self.prev_box[1] + self.velocity[1])
+        return (self.fx, self.fy)
+
+    def _accept_pos(self, x, y, score, source, detail=""):
+        c = Candidate(float(x), float(y), self.fw, self.fh, round(float(score), 4),
+                      source, "normal" if score >= 0.62 else "suspected",
+                      self.target, detail)
+        c.sources = [source]
+        # 速度：最近接受位置差分中位数，抗单帧抖动
+        self._pos_hist.append((self.frame_index, float(x), float(y)))
+        self._pos_hist = self._pos_hist[-12:]
+        if len(self._pos_hist) >= 5:
+            diffs = []
+            for (t1, x1, y1), (t2, x2, y2) in zip(self._pos_hist, self._pos_hist[1:]):
+                if t2 > t1:
+                    diffs.append(((x2 - x1) / (t2 - t1), (y2 - y1) / (t2 - t1)))
+            if diffs:
+                vx = float(np.median([d[0] for d in diffs]))
+                vy = float(np.median([d[1] for d in diffs]))
+                self.velocity = (max(-35.0, min(35.0, vx)), max(-35.0, min(35.0, vy)))
+        self.prev_box = (float(x), float(y), self.fw, self.fh)
+        self._reliable_box = self.prev_box
+        self._miss_streak = 0
+        self._jump_hist = []
+        return c
+
+    def _roi_track(self, frame_bgr):
+        """段内跟踪：预测位附近灰度+字形联合评分图取峰，偏离线拒绝。
+        单一灰度假高分（背景）无字形支持时不接受，防误锁乱跳。"""
+        px, py = self._predicted()
+        gate_x = max(20.0, 0.4 * self.fw)
+        gate_y = max(14.0, 0.65 * self.fh)
+        H, W = frame_bgr.shape[:2]
+        cx1 = max(0, int(px - gate_x - 4)); cy1 = max(0, int(py - gate_y - 4))
+        cx2 = min(W, int(px + self.fw + gate_x + 4))
+        cy2 = min(H, int(py + self.fh + gate_y + 4))
+        crop = frame_bgr[cy1:cy2, cx1:cx2]
+        if crop.shape[0] < self.fh or crop.shape[1] < self.fw:
+            return None
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        d = gray.astype(np.float32) - cv2.GaussianBlur(gray, (0, 0), 2).astype(np.float32)
+        imgs = {"gray": gray,
+                "strokepos": np.clip(d, 0, 255).astype(np.uint8),
+                "strokeneg": np.clip(-d, 0, 255).astype(np.uint8)}
+        maps = {}
+        for t in self.templates:
+            if t["name"] != "whole" or t["kind"] not in imgs:
+                continue
+            if t.get("flip"):
+                continue
+            tpl = t["img"]
+            if tpl.shape[0] > gray.shape[0] or tpl.shape[1] > gray.shape[1]:
+                continue
+            if tpl.std() < 3:
+                continue
+            res = cv2.matchTemplate(imgs[t["kind"]], tpl, cv2.TM_CCOEFF_NORMED)
+            if t["kind"] == "gray":
+                maps["gray"] = res
+            else:
+                # 字形峰位校正偏移：平移评分图
+                ox, oy = int(round(self._stroke_offset[0])), int(round(self._stroke_offset[1]))
+                if ox or oy:
+                    shifted = np.full_like(res, -1.0)
+                    sx1, sy1 = max(0, ox), max(0, oy)
+                    sx2 = min(res.shape[1], res.shape[1] + ox)
+                    sy2 = min(res.shape[0], res.shape[0] + oy)
+                    if sx2 > sx1 and sy2 > sy1:
+                        shifted[sy1:sy2, sx1:sx2] = res[sy1-oy:sy2-oy, sx1-ox:sx2-ox]
+                    res = shifted
+                maps["stroke"] = res if "stroke" not in maps else np.maximum(maps["stroke"], res)
+        if not maps:
+            return None
+        shape = next(iter(maps.values())).shape
+        gray_m = maps.get("gray", np.zeros(shape, np.float32))
+        stroke_m = maps.get("stroke", np.zeros(shape, np.float32))
+        has_stroke = "stroke" in maps
+        combined = 0.45 * gray_m + 0.85 * stroke_m if has_stroke else gray_m
+        # 只在预测门内取峰，距离惩罚
+        ys, xs = np.mgrid[0:shape[0], 0:shape[1]]
+        dx = (xs + cx1 - px) / gate_x
+        dy = (ys + cy1 - py) / gate_y
+        dist2 = dx * dx + dy * dy
+        score_m = combined - 0.05 * dist2
+        score_m[dist2 > 1.0] = -9
+        _, peak, _, loc = cv2.minMaxLoc(score_m)
+        x, y = cx1 + loc[0], cy1 + loc[1]
+        g = float(gray_m[loc[1], loc[0]])
+        st = float(stroke_m[loc[1], loc[0]]) if has_stroke else 0.0
+        cand = Candidate(float(x), float(y), self.fw, self.fh,
+                         round(min(0.95, max(g, 0.35 + st)), 4),
+                         "template-roi", "normal", self.target,
+                         f"corr={st:.3f} gray={g:.3f}")
+        cand.sources = [cand.source]
+        self.last_candidates = [cand]
+        accept = (g >= 0.62 and (not has_stroke or st >= 0.24)) or st >= 0.34 \
+            or (g >= 0.50 and st >= 0.30)
+        if not accept:
+            return None
+        bx = 0.7 * x + 0.3 * px
+        by = 0.7 * y + 0.3 * py
+        score = max(0.66, min(0.95, 0.45 * g + 0.85 * st + 0.25))
+        return self._accept_pos(bx, by, score, "template-roi",
+                                f"corr={st:.3f} gray={g:.3f}")
+
+    def _miss_frame(self, frame_bgr, full_cands_fn, full_after=1):
+        """漏识别/疑似跳段：先按匀速预测补框；连续漏>=2帧才全图找新段候选，
+        新位置持续>=5帧且沿新线匀速、证据强，才 provisional 换段；
+        最终由离线轨迹确认，单帧/几帧乱跳不换段。"""
+        px, py = self._predicted()
+        H, W = frame_bgr.shape[:2]
+        px = min(max(px, 0.0), max(0.0, W - self.fw))
+        py = min(max(py, 0.0), max(0.0, H - self.fh))
+        self._miss_streak += 1
+        pred = Candidate(float(px), float(py), self.fw, self.fh, 0.55,
+                         "trajectory-predicted", "suspected", self.target,
+                         "匀速预测补框")
+        pred.sources = [pred.source]
+        if self._miss_streak >= full_after and (full_after == 1 or (self._miss_streak - full_after) % 3 == 0):
+            full = full_cands_fn()
+            if full:
+                self.last_candidates = list(full)
+                top = full[0]
+                raw = 0.0
+                if "corr=" in (top.detail or ""):
+                    try:
+                        raw = float(top.detail.split("corr=")[1].split()[0])
+                    except Exception:
+                        pass
+                strong = (top.score >= 0.80 and raw >= 0.50) or \
+                    (any("/" in src and "template" not in src
+                         for src in (top.sources or [top.source]))
+                     and top.score >= 0.70)
+                if strong and (abs(top.x - px) > 0.5 * self.fw
+                               or abs(top.y - py) > 0.9 * self.fh):
+                    self._jump_hist.append((self.frame_index, top.x, top.y))
+                    self._jump_hist = self._jump_hist[-6:]
+                    if len(self._jump_hist) >= 5:
+                        hs = self._jump_hist[-5:]
+                        vxs = [(hs[i+1][1]-hs[i][1]) / max(1, hs[i+1][0]-hs[i][0])
+                               for i in range(4)]
+                        vys = [(hs[i+1][2]-hs[i][2]) / max(1, hs[i+1][0]-hs[i][0])
+                               for i in range(4)]
+                        if (max(vxs) - min(vxs) < 6 and max(vys) - min(vys) < 6
+                                and abs(np.median(vxs)) <= 35
+                                and abs(np.median(vys)) <= 35):
+                            # 新段持续成立：换段，速度重置为新线速度
+                            self.velocity = (float(np.median(vxs)),
+                                             float(np.median(vys)))
+                            self._pos_hist = [(t, x, y) for t, x, y in hs]
+                            return self._accept_pos(top.x, top.y,
+                                                    max(top.score, 0.66),
+                                                    top.source, "跳段持续确认")
+                else:
+                    self._jump_hist = []
+        # 预测补框也推进位置（沿线走），但不更新速度
+        self.prev_box = (float(px), float(py), self.fw, self.fh)
+        return pred
+
+
     def recognize_frame(self, frame_bgr):
         t0 = time.time()
         self._cache = {}
@@ -1015,78 +1235,140 @@ class Recognizer:
         self.last_cut = bool(self._prev_small is not None and
                              np.mean(cv2.absdiff(small, self._prev_small)) > 25)
         self._prev_small = small
-        self._need_anchor = bool(self.last_cut or self.frame_index % 15 == 0)
+        self._need_anchor = False
         if self.frame_index == 0:
-            c = Candidate(self.fx, self.fy, self.fw, self.fh, 1.0,
-                          "first-box", "normal", self.target, "首帧用户框选")
-            c.sources = [c.source]
-            status, kept = self._finish([c])
+            c = self._accept_pos(self.fx, self.fy, 1.0, "first-box", "首帧用户框选")
+            self.last_candidates = [c]
+            status, kept = "normal", [c]
             self.last_path = "first"
         elif self.technique == "ocr":
             self.path_counts["ocr"] += 1
             self.last_path = "ocr"
-            # 纯OCR提速：上一帧附近区域检测（水印连续移动），找不到再全图
-            kept = []
-            if self.prev_box:
-                px, py, pw, ph = self.prev_box
-                region = (px - pw * 1.5, py - ph * 3, pw * 4, ph * 7)
-                kept = self.merge(self._ocr_candidates(frame_bgr, region=region))
-            if not kept or kept[0].score < 0.62:
-                kept = self.merge(kept + self._ocr_candidates(frame_bgr))
-            status, kept = self._finish(kept)
+            px, py = self._predicted()
+            region = (px - self.fw * 1.2, py - self.fh * 2.5,
+                      self.fw * 3.4, self.fh * 6)
+            cands = self._ocr_candidates(frame_bgr, region=region)
+            cands = self._calibrate_ocr(cands)
+            self.last_candidates = list(cands)
+            gate_x, gate_y = max(26.0, 0.5 * self.fw), max(18.0, 1.0 * self.fh)
+            near = [c for c in cands if abs(c.x - px) <= gate_x
+                    and abs(c.y - py) <= gate_y and c.score >= 0.55]
+            if near:
+                top = max(near, key=lambda c: c.score
+                          - 0.3 * (((c.x-px)/gate_x)**2 + ((c.y-py)/gate_y)**2))
+                bx = 0.65 * top.x + 0.35 * px
+                by = 0.65 * top.y + 0.35 * py
+                kept = [self._accept_pos(bx, by, max(top.score, 0.66),
+                                         top.source, top.detail)]
+                status = "normal"
+            else:
+                def full_ocr():
+                    # 全图OCR分3横带轮跑，单帧不叠加整图耗时；离线回填补齐
+                    H, W = frame_bgr.shape[:2]
+                    band = max(0, (self._miss_streak - 3) // 3) % 3
+                    y0 = band * H / 3 - self.fh
+                    fc = self._calibrate_ocr(self._ocr_candidates(
+                        frame_bgr, region=(0, y0, W, H / 3 + 2 * self.fh)))
+                    return self.merge(fc) if fc else []
+                kept = [self._miss_frame(frame_bgr, full_ocr, full_after=3)]
+                status = kept[0].status
         else:
-            fast = self._fast_path(frame_bgr)
-            if fast is not None and fast.score >= 0.80 and \
-                    self._stroke_support(frame_bgr, (fast.x, fast.y, fast.w, fast.h)) < 0.38:
-                fast = None  # 灰度假高分且无字形证据：走慢路径全图找字形
             spot = (self.technique == "hybrid" and self.spot_check_every
                     and self.frame_index > 0
                     and self.frame_index % self.spot_check_every == 0)
-            if fast is not None and fast.score >= 0.80 and not spot and not self._force_slow:
+            if spot and not self._force_slow:
+                # 混合抽查：预测位区域OCR读不到目标字=可能跳段/误锁，
+                # 本帧转全图找新位置（往前倒双框由离线轨迹处理）
+                px, py = self._predicted()
+                region = (px - self.fw * 1.2, py - self.fh * 2.5,
+                          self.fw * 3.4, self.fh * 6)
+                vc = self._calibrate_ocr(
+                    self._ocr_candidates(frame_bgr, passes=1, region=region))
+                if not any(abs(c.x - px) <= 0.6 * self.fw
+                           and abs(c.y - py) <= 1.2 * self.fh
+                           and c.score >= 0.55 for c in vc):
+                    self._force_slow = True
+            tracked = None if self._force_slow else self._roi_track(frame_bgr)
+            if tracked is not None:
                 self.path_counts["fast"] += 1
                 self.last_path = "fast"
-                fast.sources = [fast.source]
-                status, kept = self._finish([fast])
-            elif spot and fast is not None and fast.score >= 0.80:
-                # OCR抽查纠偏：识别模型读预测框小图，后台线程跑不阻塞本帧；
-                # 读不出目标字则下一帧强制全图慢路径重定位
-                self.path_counts["spot"] += 1
-                self.last_path = "spot"
-                if self._spot_thread is None or not self._spot_thread.is_alive():
-                    crop_frame = frame_bgr.copy()
-                    box = (fast.x, fast.y, fast.w, fast.h)
-                    def _spot():
-                        try:
-                            txt, conf = ocr_crop_text(self.engines["rec-only"], crop_frame, box)
-                            if self.target not in txt and conf < 0.9:
-                                self._force_slow = True
-                        except Exception:
-                            pass
-                    self._spot_thread = threading.Thread(target=_spot, daemon=True)
-                    self._spot_thread.start()
-                fast.sources = [fast.source]
-                status, kept = self._finish([fast])
+                kept = [tracked]
+                status = tracked.status
             else:
                 self.path_counts["slow"] += 1
                 self.last_path = "slow"
+                was_force = self._force_slow
                 self._force_slow = False
-                kept = self._slow_path(frame_bgr)
-                if self.prev_box:
-                    px, py, pw, ph = self.prev_box
-                    pred = Candidate(min(max(px + self.velocity[0], 0), frame_bgr.shape[1] - pw),
-                                     min(max(py + self.velocity[1], 0), frame_bgr.shape[0] - ph),
-                                     pw, ph, 0.40, "prev-predicted", "suspected",
-                                     self.target, "上一帧位置预测候选")
-                    pred.sources = [pred.source]
-                    kept = self.merge(kept + [pred])
-                if fast is not None:
-                    fast.sources = [fast.source]
-                    kept = self.merge([fast] + kept)
-                status, kept = self._finish(kept)
+                def full_search():
+                    # 跳段候选只需整串字形全图+（混合）OCR，不跑全部慢层
+                    half = cv2.resize(frame_bgr, None, fx=0.5, fy=0.5,
+                                      interpolation=cv2.INTER_AREA)
+                    kept_full = self._template_candidates(
+                        half, names=("whole",),
+                        kinds=(self._glyph_kind,), scales=(0.5,),
+                        max_peaks=5)
+                    for c in kept_full:
+                        c.x *= 2; c.y *= 2
+                    kept_full = self._rerank_stroke(self.merge(kept_full)) if kept_full else []
+                    if (not kept_full or kept_full[0].score < 0.62) \
+                            and self.technique == "hybrid":
+                        kept_full = self.merge(
+                            kept_full + self._calibrate_ocr(
+                                self._ocr_candidates(frame_bgr)))
+                    # 字形候选校正到用户框坐标系
+                    ox, oy = self._stroke_offset
+                    for c in kept_full:
+                        if any("stroke" in src for src in (c.sources or [c.source])):
+                            c.x += ox; c.y += oy
+                    return kept_full
+                if was_force:
+                    # OCR抽查不符：全图找一次，强候选在线附近才纠正
+                    full = full_search()
+                    self.last_candidates = list(full)
+                    px, py = self._predicted()
+                    near = [c for c in full if abs(c.x - px) <= 0.25 * self.fw
+                            and abs(c.y - py) <= 0.6 * self.fh]
+                    if near:
+                        top = near[0]
+                        kept = [self._accept_pos(top.x, top.y,
+                                                 max(top.score, 0.66),
+                                                 top.source, top.detail)]
+                    else:
+                        kept = [self._miss_frame(frame_bgr, lambda: full)]
+                    status = kept[0].status
+                else:
+                    kept = [self._miss_frame(frame_bgr, full_search)]
+                    status = kept[0].status
+        # 每帧框数>1：额外强候选保留（正常帧仍一框）
+        if self.max_boxes > 1 and len(self.last_candidates) > 1:
+            main = kept[0]
+            extras = [c for c in self.last_candidates
+                      if c.score >= 0.72
+                      and (abs(c.x - main.x) > 0.6 * self.fw
+                           or abs(c.y - main.y) > 0.9 * self.fh)]
+            for c in extras[:self.max_boxes - 1]:
+                c.w, c.h = self.fw, self.fh
+                kept.append(c)
         self.last_ms = (time.time() - t0) * 1000
-        if not self.last_candidates:
-            self.last_candidates = kept
         return status, kept
+
+    def _calibrate_ocr(self, cands):
+        """OCR框与用户框的系统偏移用首个近首帧候选标定后统一校正。"""
+        if self._ocr_offset is None and cands and self.frame_index <= 2:
+            near = [c for c in cands if abs(c.x - self.fx) < 0.8 * self.fw
+                    and abs(c.y - self.fy) < 1.5 * self.fh and c.score >= 0.6]
+            if near:
+                b = max(near, key=lambda c: c.score)
+                self._ocr_offset = (self.fx - b.x, self.fy - b.y)
+        if self._ocr_offset:
+            ox, oy = self._ocr_offset
+            for c in cands:
+                c.x += ox; c.y += oy
+        for c in cands:
+            c.w, c.h = self.fw, self.fh
+            if not c.sources:
+                c.sources = [c.source]
+        return cands
 
     def first_frame_ocr(self, frame_bgr):
         if "rec-only" not in self.engines:
@@ -1133,157 +1415,187 @@ def iter_frames(input_path, max_frames=0, stride=1):
 
 
 def refine_trajectory(results, all_cands, cuts, box, target, max_boxes):
-    """段轨迹约束（通用）：水印匀速移动、跳变后新段重新锚定。
-    OCR强锚点拟合匀速直线，拿不准帧用预测位；识别位与预测位冲突时
-    双框（预测位+识别位）即使最多框数=1，重叠则合并。轨迹只在
-    识别拿不准/冲突时介入，强识别且与轨迹一致时不动。"""
+    """轨迹锁定：匀速段约10秒才跳段，切镜不是跳段。段内只沿线走，
+    偏离候选拒绝，漏帧匀速补框；跳段须新位置持续>=5帧沿新线匀速才确认，
+    确认前4帧双框（旧预测+新位置），第5帧起单框新段。"""
     if not results:
         return results
+    n = len(results)
     fw, fh = float(box[2]), float(box[3])
-    # 分段（切镜处断开）
-    segs, start = [], 0
-    for i in range(1, len(results)):
-        if i < len(cuts) and cuts[i]:
-            segs.append((start, i)); start = i
-    segs.append((start, len(results)))
-    # 无切镜的瞬间跳变：OCR锚点位置突跳处也分段
-    split_segs = []
-    for s0, s1 in segs:
+    gate_x = max(16.0, 0.22 * fw)
+    gate_y = max(12.0, 0.6 * fh)
+    # 锚点：在线接受位为主；疑似/漏帧的全图候选作跳段证据
+    anchors = []
+    for i in range(n):
         pts = []
-        for i in range(s0, s1):
-            for c in all_cands[i] if i < len(all_cands) else []:
-                if (c.source.startswith("ocr-") and c.score >= 0.65) or \
-                        ("stroke" in c.source and
-                         ((c.source.startswith("template-whole") and c.score >= 0.34) or
-                          (c.source.startswith("template-char") and c.score >= 0.50))):
-                    pts.append((i, c.x, c.y)); break
-        bounds = [s0]
-        for j, ((t1, x1, y1), (t2, x2, y2)) in enumerate(zip(pts, pts[1:])):
-            if ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5 > 1.5 * fw and t2 - t1 <= 10:
-                # 跳变须持续：后续锚点在新位置附近成串，假锚点不切段
-                nxt = pts[j + 1:j + 5]
-                sustained = sum(1 for (t3, x3, y3) in nxt
-                                if abs(x3 - x2) < 1.5 * fw + 35 * (t3 - t2)
-                                and abs(y3 - y2) < 1.5 * fw + 35 * (t3 - t2))
-                if sustained >= 3:
-                    bounds.append(max(s0 + 1, t2 - 2))
-        bounds.append(s1)
-        # 短段（<6帧）多为假锚点切出的，不分段，靠RANSAC多数轨迹纠正
-        merged = [bounds[0]]
-        for b in bounds[1:-1]:
-            if b - merged[-1] >= 6 and s1 - b >= 6:
-                merged.append(b)
-        merged.append(s1)
-        split_segs += [(merged[i], merged[i + 1]) for i in range(len(merged) - 1)
-                       if merged[i + 1] > merged[i]]
-    segs = split_segs
-    prev_vel = None; prev_end = None
-    for s0, s1 in segs:
-        anchors = []
-        for i in range(s0, s1):
-            got = 0
+        res = results[i]["candidates"][:1]
+        if res and res[0].source not in ("trajectory-predicted", "prev-predicted"):
+            pts.append((float(res[0].x), float(res[0].y), float(res[0].score)))
+        if results[i]["status"] != "normal" or not pts:
             for c in all_cands[i] if i < len(all_cands) else []:
                 srcs = c.sources or [c.source]
-                if ((c.source.startswith("ocr-") or any(src.startswith("ocr-") for src in srcs)) and c.score >= 0.65) or \
-                        any("stroke" in src and
-                            ((src.startswith("template-whole") and c.score >= 0.34) or
-                             (src.startswith("template-char") and c.score >= 0.50))
-                            for src in srcs):
-                    raw = c.score
+                if ((any("stroke" in src for src in srcs) and c.score >= 0.60)
+                        or (any("/" in src and "template" not in src for src in srcs)
+                            and c.score >= 0.55)):
+                    raw = float(c.score)
                     if "corr=" in (c.detail or ""):
-                        try:
-                            raw = float(c.detail.split("corr=")[1].split()[0])
-                        except Exception:
-                            pass
-                    anchors.append((i, c.x + (c.w - fw) / 2, c.y + (c.h - fh) / 2, raw))
-                    got += 1
-                    if got >= 4:
-                        break
-        if s0 == 0:
-            anchors.insert(0, (0, float(box[0]), float(box[1]), 1.0))
-        safe_print('[轨迹] 段%d-%d 锚点%s' % (s0, s1, [(a[0], round(a[1]), round(a[2])) for a in anchors]), flush=True)
-        vel = None; base = None; inliers = []
-        if len(anchors) >= 2:
-            best = None
-            for a in anchors:
-                for b in anchors:
-                    if b[0] <= a[0]:
-                        continue
-                    vx = (b[1] - a[1]) / (b[0] - a[0]); vy = (b[2] - a[2]) / (b[0] - a[0])
-                    if abs(vx) > 35 or abs(vy) > 35:
-                        continue
-                    if s0 == 0 and (abs(a[1] + vx * (0 - a[0]) - box[0]) > 25
-                                    or abs(a[2] + vy * (0 - a[0]) - box[1]) > 25):
-                        continue  # 首段轨迹必须过用户首帧框
-                    inl_all = [p for p in anchors
-                               if abs(p[1] - (a[1] + vx * (p[0] - a[0]))) < 20
-                               and abs(p[2] - (a[2] + vy * (p[0] - a[0]))) < 20]
-                    # 每帧多假设只计一次（取离线最近者）
-                    by_frame = {}
-                    for p in inl_all:
-                        err = abs(p[1] - (a[1] + vx * (p[0] - a[0]))) + abs(p[2] - (a[2] + vy * (p[0] - a[0])))
-                        if p[0] not in by_frame or err < by_frame[p[0]][0]:
-                            by_frame[p[0]] = (err, p)
-                    inl = [by_frame[t][1] for t in sorted(by_frame)]
-                    # 跨段连续性：与上一段末位置接近的轨迹优先（防假轨迹打平）
-                    cont = 0.0
-                    if prev_end is not None:
-                        pt, px_, py_ = prev_end
-                        ex = a[1] + vx * (pt - a[0]); ey = a[2] + vy * (pt - a[0])
-                        cont = max(0.0, 2.0 - ((ex - px_) ** 2 + (ey - py_) ** 2) ** 0.5 / max(fw, 1.0))
-                    key = (len(inl) + cont + sum(p[3] for p in inl), sum(p[3] for p in inl))
-                    if best is None or key > best[0]:
-                        best = (key, inl)
-            if best and len(best[1]) >= 2 and best[1][-1][0] > best[1][0][0]:
-                inliers = best[1]
-                ts = np.array([p[0] for p in inliers], float)
-                xs = np.array([p[1] for p in inliers], float)
-                ys = np.array([p[2] for p in inliers], float)
-                vx, x0 = np.polyfit(ts, xs, 1); vy, y0 = np.polyfit(ts, ys, 1)
-                vel = (float(vx), float(vy)); base = (float(x0), float(y0))
-        if vel is None and len(anchors) == 1 and prev_vel is not None:
-            a = anchors[0]; vel = prev_vel
-            base = (a[1] - vel[0] * a[0], a[2] - vel[1] * a[0]); inliers = anchors
-        if vel is None and len(anchors) == 1 and s1 - s0 == 1:
-            a = anchors[0]
-            pred = Candidate(float(a[1]), float(a[2]), fw, fh, 0.8,
-                             "ocr-anchor", "suspected", target, "单帧段OCR锚点")
-            pred.sources = [pred.source]
-            cur = results[s0]["candidates"]
-            if cur and ((cur[0].x - a[1]) ** 2 + (cur[0].y - a[2]) ** 2) ** 0.5 > 0.4 * fw:
-                results[s0]["candidates"] = [pred, cur[0]]
-            else:
-                results[s0]["candidates"] = [pred]
-            results[s0]["status"] = "suspected"
-            continue
-        if vel is None:
-            continue
-        if len(inliers) >= 3 and inliers[-1][0] - inliers[0][0] >= 5:
-            prev_vel = vel
-        prev_end = (s1 - 1, base[0] + vel[0] * (s1 - 1), base[1] + vel[1] * (s1 - 1))
-        for i in range(s0, s1):
-            px = base[0] + vel[0] * i; py = base[1] + vel[1] * i
-            pred = Candidate(float(px), float(py), fw, fh, 0.66,
-                             "trajectory-predicted", "suspected", target,
-                             "匀速轨迹预测位（锚点拟合）")
-            pred.sources = [pred.source]
-            cur = results[i]["candidates"]
-            if not cur:
-                results[i]["candidates"] = [pred]; results[i]["status"] = "suspected"
-                continue
-            top = cur[0]
-            d = ((top.x - px) ** 2 + (top.y - py) ** 2) ** 0.5
-            if d <= 0.3 * fw and abs(top.y - py) <= 0.5 * fh:
-                continue  # 一致/重叠合并，不动
-            if top.score >= 0.62 and i - s0 < 3:
-                # 跳段不确定期双框：预测位+识别位，确认后恢复单框
-                results[i]["candidates"] = [pred, top]
-                results[i]["status"] = "suspected"
-            else:
-                results[i]["candidates"] = [pred]
-                results[i]["status"] = "suspected"
-    return results
+                        try: raw = float(c.detail.split("corr=")[1].split()[0])
+                        except Exception: pass
+                    if any("strokeneg" in src for src in srcs):
+                        raw *= 0.72
+                    raw = max(0.0, raw - 0.30) * 3.0  # 拉开真峰与背景峰差距
+                    pts.append((float(c.x), float(c.y), raw))
+        pts.sort(key=lambda q: -q[2])
+        kept = []
+        for q in pts:
+            if all(abs(q[0]-k[0]) > 8 or abs(q[1]-k[1]) > 8 for k in kept):
+                kept.append(q)
+        anchors.append(kept[:4])
+    anchors[0] = [(float(box[0]), float(box[1]), 1.0)]
 
+    segments = []
+    s = 0
+    start_pt = (float(box[0]), float(box[1]))
+    anchor_t = 0
+    transition_until = 0  # 新段确认帧：此前为往前倒的双框过渡帧
+    while s < n and len(segments) < 60:
+        # 候选线：过段起点，速度由后续锚点定（采样步长控量）
+        lines = {(0.0, 0.0)}
+        horizons = [d for d in (3, 5, 8, 12, 20, 30, 45, 60, 90, 120, 180,
+                                240, 360, 480, 720, 960, 1200) if anchor_t + d < n]
+        for d in horizons:
+            t2 = anchor_t + d
+            for (x2, y2, sc) in anchors[t2]:
+                vx = (x2 - start_pt[0]) / d
+                vy = (y2 - start_pt[1]) / d
+                if abs(vx) <= 35 and abs(vy) <= 35:
+                    lines.add((round(vx * 4) / 4, round(vy * 4) / 4))
+        # 锚点数组化评分
+        best = None
+        for (vx, vy) in lines:
+            x0 = start_pt[0] - vx * anchor_t
+            y0 = start_pt[1] - vy * anchor_t
+            inl = {}
+            gap = 0; end = s; last = s - 1
+            for t in range(s, n):
+                px, py = x0 + vx * t, y0 + vy * t
+                hit = None
+                for (x, y, sc) in anchors[t]:
+                    if abs(x - px) <= gate_x and abs(y - py) <= gate_y:
+                        if hit is None or sc > hit[2]:
+                            hit = (x, y, sc)
+                if hit:
+                    inl[t] = hit; gap = 0; last = t; end = t + 1
+                else:
+                    gap += 1
+                    if gap >= 10 and t - s >= 10:
+                        end = last + 1
+                        break
+            else:
+                end = n
+            cover = sum(inl[t][2] for t in inl if t < end)
+            missing = max(0, (end - s) - len([t for t in inl if t < end]))
+            score = cover + 0.02 * (end - s) - 0.03 * missing
+            if best is None or score > best[0]:
+                best = (score, vx, x0, vy, y0, end, inl)
+        if best is None or best[5] <= s:
+            vx = segments[-1][2] if segments else 0.0
+            vy = segments[-1][4] if segments else 0.0
+            segments.append((s, n, vx, start_pt[0] - vx * anchor_t,
+                             vy, start_pt[1] - vy * anchor_t, {}, transition_until))
+            break
+        _, vx, x0, vy, y0, end, inl = best
+        # inlier重拟合两轮
+        for _ in range(2):
+            pts = [(t, inl[t][0], inl[t][1]) for t in sorted(inl) if t < end]
+            if len(pts) >= 3 and pts[-1][0] > pts[0][0]:
+                ts = np.array([q[0] for q in pts], float)
+                vx, x0 = [float(v) for v in np.polyfit(ts, [q[1] for q in pts], 1)]
+                vy, y0 = [float(v) for v in np.polyfit(ts, [q[2] for q in pts], 1)]
+                inl = {t: v for t, v in inl.items()
+                       if abs(v[0] - (x0 + vx * t)) <= gate_x
+                       and abs(v[1] - (y0 + vy * t)) <= gate_y}
+        if s == 0:
+            dx = float(box[0]) - x0; dy = float(box[1]) - y0
+            if abs(dx) <= 0.5 * fw and abs(dy) <= fh:
+                x0 += dx; y0 += dy
+        inl = {t: v for t, v in inl.items() if t < end}
+        if end >= n:
+            segments.append((s, n, vx, x0, vy, y0, inl, transition_until))
+            break
+        # 新段：持续>=5帧的强锚点串
+        # 新段多候选竞争：比未来匀速线覆盖，不取第一个持续背景峰
+        nxt = None; nxt_score = -1
+        old_x, old_y = x0 + vx * end, y0 + vy * end
+        for t in range(end, min(n, end + 12)):
+            for (x, y, sc) in anchors[t]:
+                for d in (5, 10, 20, 40, 80, 160, 320):
+                    if t + d >= n: continue
+                    for (x2, y2, sc2) in anchors[t+d]:
+                        vx2, vy2 = (x2-x)/d, (y2-y)/d
+                        if abs(vx2) > 35 or abs(vy2) > 35: continue
+                        cover = 0.0; hits = 0; span = min(n, t+max(30, d))
+                        for t2 in range(t, span):
+                            px2, py2 = x+vx2*(t2-t), y+vy2*(t2-t)
+                            hit = [q[2] for q in anchors[t2] if abs(q[0]-px2) <= gate_x and abs(q[1]-py2) <= gate_y]
+                            if hit: cover += max(hit); hits += 1
+                        val = cover - 0.02*(t-end) - 3.0*float(np.log1p(((x-old_x)**2+(y-old_y)**2)**0.5/max(1.0,fw)))
+                        if hits >= 5 and val > nxt_score:
+                            nxt_score = val; nxt = (t, x, y)
+                # 静止线也竞争
+                cover = sum(max([q[2] for q in anchors[t2] if abs(q[0]-x) <= gate_x and abs(q[1]-y) <= gate_y], default=0) for t2 in range(t, min(n, t+30)))
+                val = cover - 0.02*(t-end) - 3.0*float(np.log1p(((x-old_x)**2+(y-old_y)**2)**0.5/max(1.0,fw)))
+                if val > nxt_score:
+                    nxt_score = val; nxt = (t, x, y)
+        if nxt is None:
+            segments.append((s, n, vx, x0, vy, y0, inl, transition_until))
+            break
+        # 往前倒：旧段到最后准确帧(end)，中间帧双框，新段从end起
+        # 用新线外推回填，nxt[0]为确认帧，其后单框
+        segments.append((s, end, vx, x0, vy, y0, inl, transition_until))
+        s = end
+        anchor_t = nxt[0]
+        transition_until = end + 4  # 确认前双框
+        start_pt = (nxt[1], nxt[2])
+
+    for idx, (s, e, vx, x0, vy, y0, inl, trans_until) in enumerate(segments):
+        ratio = len(inl) / max(1, e - s)
+        gap_run = 0
+        for t in range(s, e):
+            px, py = x0 + vx * t, y0 + vy * t
+            if t in inl:
+                ax, ay, asc = inl[t]
+                bx, by = 0.7 * ax + 0.3 * px, 0.7 * ay + 0.3 * py
+                gap_run = 0
+                status, src, score = "normal", "trajectory-locked", max(0.66, min(0.95, asc))
+            else:
+                bx, by = px, py
+                gap_run += 1
+                status = "normal" if (gap_run <= 5 and ratio >= 0.5) else "suspected"
+                src = "trajectory-predicted"
+                score = 0.66 if status == "normal" else 0.55
+            main = Candidate(float(bx), float(by), fw, fh, round(float(score), 4),
+                             src, status, target, "匀速轨迹锁定")
+            main.sources = [src]
+            cands = [main]
+            if idx > 0 and t < trans_until:
+                ps, pe, pvx, px0, pvy, py0, _, _ = segments[idx - 1]
+                ox, oy = px0 + pvx * t, py0 + pvy * t
+                if abs(ox - bx) > 0.5 * fw or abs(oy - by) > 0.9 * fh:
+                    old = Candidate(float(ox), float(oy), fw, fh, 0.55,
+                                    "trajectory-predicted", "suspected", target,
+                                    "跳段确认前旧轨迹预测位（双框）")
+                    old.sources = [old.source]
+                    cands.append(old)
+                    main.status = "suspected"
+                    status = "suspected"
+            if max_boxes > 1:
+                for c in results[t]["candidates"]:
+                    if c.score >= 0.72 and len(cands) < max_boxes and abs(c.x - bx) > 0.6 * fw:
+                        cands.append(c)
+            results[t]["candidates"] = cands
+            results[t]["status"] = status
+    return results
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="v2 水印识别原型")
@@ -1391,22 +1703,6 @@ def main(argv=None):
         src_map = {(round(c.x,1), round(c.y,1)): c.sources for c in all_cands[i]} if i < len(all_cands) else {}
         for c in r["candidates"]:
             c.sources = src_map.get((round(c.x,1), round(c.y,1)), [c.source])
-    if args.technique != "template" and results:
-        # 关键帧OCR锚点：每段首/中/末帧原分辨率检测，给轨迹拟合锚点
-        segs, _st = [], 0
-        for _i in range(1, len(results)):
-            if _i < len(cuts) and cuts[_i]:
-                segs.append((_st, _i)); _st = _i
-        segs.append((_st, len(results)))
-        want = sorted({x for a, b in segs for x in (list(range(a, b)) if b - a <= 8 else list(range(a, b, 5)) + [b - 1])})
-        try:
-            for idx, frame, _fps in iter_frames(args.input, args.max_frames, args.stride):
-                if idx in want:
-                    oc = rec._ocr_candidates(frame, passes=3)
-                    if oc:
-                        all_cands[idx] = list(all_cands[idx]) + oc
-        except Exception as e:
-            safe_print(f"[警告] 关键帧锚点失败: {e}", flush=True)
     results = refine_trajectory(results, all_cands, cuts, box, args.text, args.max_boxes)
     for r in results:
         r["candidates"] = [{**asdict(c),
