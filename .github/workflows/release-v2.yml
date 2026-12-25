@@ -12,8 +12,8 @@ permissions:
 env:
   PKG_DIR: 视频水印跟踪区域模糊-v2便携包
   # GitHub Release 附件名会剥离中文，zip 文件名用英文，包内文件夹仍是中文
-  ZIP_NAME: watermark-tracker-blur-v2.7.1-portable.zip
-  RELEASE_TAG: v2.7.1
+  ZIP_NAME: watermark-tracker-blur-v2.7.2-portable.zip
+  RELEASE_TAG: v2.7.2
 
 jobs:
   build-and-release:
@@ -216,7 +216,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view $env:RELEASE_TAG 2>$null; if ($LASTEXITCODE -ne 0) { gh release create $env:RELEASE_TAG --title "视频水印跟踪区域模糊 v2.7.1 便携包" --notes "默认混合识别：模板定位+OCR纠偏，平均每帧不超过0.1秒。下载zip解压，打开文件夹里的exe即可使用，不用安装、不用另外下载依赖。个人需求定制、不做精简。Windows 64位。" }
+          gh release view $env:RELEASE_TAG 2>$null; if ($LASTEXITCODE -ne 0) { gh release create $env:RELEASE_TAG --title "视频水印跟踪区域模糊 v2.7.2 便携包" --notes "默认混合识别：模板定位+OCR纠偏，平均每帧不超过0.1秒。下载zip解压，打开文件夹里的exe即可使用，不用安装、不用另外下载依赖。个人需求定制、不做精简。Windows 64位。" }
           gh release upload $env:RELEASE_TAG $env:ZIP_NAME --clobber
           # 删除旧分卷附件（不存在就跳过），只保留单个完整 zip
           $assets = gh release view $env:RELEASE_TAG --json assets --jq ".assets[].name"
