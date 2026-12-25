@@ -1,8 +1,8 @@
 ; 视频水印跟踪区域模糊 64 位安装包（Inno Setup）
-; 编译：ISCC /DMyAppVersion=2.7.4 /DPkgDir=<便携包目录> installer.iss
+; 编译：ISCC /DMyAppVersion=2.7.5 /DPkgDir=<便携包目录> installer.iss
 ; 只出 64 位：识别依赖 onnxruntime、OpenCV 均无 Windows 32 位版，32 位装上也用不了。
 #ifndef MyAppVersion
-  #define MyAppVersion "2.7.4"
+  #define MyAppVersion "2.7.5"
 #endif
 #ifndef PkgDir
   #define PkgDir "视频水印跟踪区域模糊-v2便携包"
