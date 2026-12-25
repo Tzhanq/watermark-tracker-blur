@@ -241,7 +241,7 @@ jobs:
             (Get-Content installer.iss -Raw) -replace 'Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"', 'Name: "english"; MessagesFile: "compiler:Default.isl"' |
               Set-Content installer.iss -Encoding utf8
           }
-          & $iscc "/DMyAppVersion=2.7.4" "/DPkgDir=$env:PKG_DIR" installer.iss
+          & $iscc "/DMyAppVersion=2.7.5" "/DPkgDir=$env:PKG_DIR" installer.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
           Get-Item $env:SETUP_NAME | Select-Object Name, Length
 
@@ -250,7 +250,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view $env:RELEASE_TAG 2>$null; if ($LASTEXITCODE -ne 0) { gh release create $env:RELEASE_TAG --title "视频水印跟踪区域模糊 v2.7.5" --notes "Windows 64 位便携包与安装包，二选一下载。个人需求定制，体积大是为识别效果，不做精简。`n`n### 1. 新增功能`n1. 新增 64 位安装包，安装到当前用户目录，不用管理员权限，带桌面快捷方式和卸载。`n2. 新增深绿色软件图标，exe、窗口、任务栏、项目首页统一。`n`n### 2. 优化`n1. 便携包与安装包为同一份程序文件，功能完全一致。`n2. 安装版记住上次识别模式，日志写不了时自动退回临时目录。`n`n### 3. 修复问题`n1. 修复便携包漏带 small 识别模型的问题。`n2. 说明：不出 32 位版，识别依赖 onnxruntime、OpenCV 均无 Windows 32 位版，装上也用不了。" }
+                gh release create $env:RELEASE_TAG --title "v2.7.5AB区间保画质" --notes "## 新增`n- AB 区间：可设置 A/B 点，仅在区间内应用模糊，并可仅导出 AB 段，区间外画面保持原样。`n- 锚点位于区间外时仍可向区间内跟踪，识别结果仅保留区间内部分。`n`n## 优化`n- 导出保画质：目标码率跟随源视频（约 2 倍源码率），编码质量提升至 CRF 14、preset slow，减少二次压缩损失。`n- 统一 yuv420p 输出并处理奇数宽高，提升播放器兼容性。`n`n## 修复`n- 修复 AB 段音频截取不精确及管道阻塞问题，改为精确截取并以 AAC 192k 输出。`n- 修复尾部帧无识别框时模糊中断，自动沿用最近有效框。`n- 修复 AB 模式进度与总帧数统计，进度按区间帧数计算。`n`n## 下载`n- 便携包：视频水印跟踪区域模糊-v2.7.5便携包.zip，解压即用。`n- 安装包：watermark-tracker-blur-v2.7.5-setup-x64.exe（64 位）。`n- 说明：不出 32 位版，识别依赖 onnxruntime、OpenCV 均无 Windows 32 位版，装上也用不了。"
           gh release upload $env:RELEASE_TAG $env:ZIP_NAME $env:SETUP_NAME --clobber
           # 删除旧分卷附件（不存在就跳过），只保留单个完整 zip
           $assets = gh release view $env:RELEASE_TAG --json assets --jq ".assets[].name"
