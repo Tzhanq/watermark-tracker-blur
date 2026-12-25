@@ -1747,6 +1747,11 @@ fn load_window_rect() -> Option<egui::Rect> {
 pub fn run() -> Result<(), String> {
     // 首次打开按设计尺寸 80%（逻辑像素，系统 125% 缩放下不占满屏）；之后恢复上次大小位置
     let mut viewport = egui::ViewportBuilder::default()
+        .with_icon(std::sync::Arc::new(egui::IconData {
+            rgba: include_bytes!("../../assets/app-icon-128.rgba").to_vec(),
+            width: 128,
+            height: 128,
+        }))
         .with_inner_size([DESIGN_W * 0.8, DESIGN_H * 0.8])
         .with_min_inner_size([1100.0, 620.0])
         .with_title("视频水印跟踪区域模糊 v2");
