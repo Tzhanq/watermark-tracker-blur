@@ -372,6 +372,28 @@ pub fn recognize_video(
     recognize_video_with_options(input, text, first_box, total_hint, "hybrid", 3, 1, None, progress, &|_| {}, cancel)
 }
 
+/// 修正重识别：与开始识别同一识别逻辑，只跑 frame_start..=frame_end，
+/// first_box 是 anchor_frame 上用户修正框（模板+种子取该帧）。
+#[allow(clippy::too_many_arguments)]
+pub fn recognize_range_with_options(
+    input: &Path,
+    text: &str,
+    anchor_box: Rect,
+    frame_start: usize,
+    frame_end: usize,
+    anchor_frame: usize,
+    technique: &str,
+    ocr_passes: u32,
+    max_boxes: u32,
+    pause_file: Option<&Path>,
+    progress: &dyn Fn(usize, usize),
+    cancel: &AtomicBool,
+) -> Result<RecognitionResult, String> {
+    recognize_inner(input, text, anchor_box, frame_end + 1 - frame_start,
+        technique, ocr_passes, max_boxes, pause_file, progress, &|_| {}, cancel,
+        Some((frame_start, frame_end, anchor_frame)))
+}
+
 /// 全视频逐帧识别。progress(done,total) 每帧回调；on_partial 在增量
 /// 结果落盘时回调已识别帧（供暂停/识别中预览）；cancel 置位则杀子进程。
 #[allow(clippy::too_many_arguments)]
@@ -387,6 +409,25 @@ pub fn recognize_video_with_options(
     progress: &dyn Fn(usize, usize),
     on_partial: &dyn Fn(RecognitionResult),
     cancel: &AtomicBool,
+) -> Result<RecognitionResult, String> {
+    recognize_inner(input, text, first_box, total_hint, technique, ocr_passes,
+        max_boxes, pause_file, progress, on_partial, cancel, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recognize_inner(
+    input: &Path,
+    text: &str,
+    first_box: Rect,
+    total_hint: usize,
+    technique: &str,
+    ocr_passes: u32,
+    max_boxes: u32,
+    pause_file: Option<&Path>,
+    progress: &dyn Fn(usize, usize),
+    on_partial: &dyn Fn(RecognitionResult),
+    cancel: &AtomicBool,
+    range: Option<(usize, usize, usize)>, // (起始帧, 结束帧, 锚帧) 修正重识别
 ) -> Result<RecognitionResult, String> {
     let paths = find_recognizer()?;
     crate::log::log(&format!("识别子进程: python={} script={} input={} text={text:?} technique={technique} passes={ocr_passes}", paths.python.display(), paths.script.display(), input.display()));
@@ -418,6 +459,12 @@ pub fn recognize_video_with_options(
     }
     if let Some(pf) = pause_file {
         cmd.arg("--pause-file").arg(pf);
+    }
+    if let Some((lo, hi, anchor)) = range {
+        cmd.arg("--frame-start").arg(lo.to_string())
+            .arg("--frame-end").arg(hi.to_string())
+            .arg("--anchor-frame").arg(anchor.to_string());
+        crate::log::log(&format!("修正重识别范围: 第{lo}-{hi}帧 锚帧{anchor}"));
     }
     let mut child = cmd.spawn().map_err(|e| { crate::log::log(&format!("识别子进程spawn失败: {e}")); format!("启动识别子进程失败：{e}") })?;
     crate::log::log(&format!("识别子进程已spawn pid={} out={} cwd={:?}", child.id(), out_path.display(), std::env::current_dir().ok()));
@@ -485,7 +532,7 @@ pub fn recognize_video_with_options(
         if let Ok(json) = std::fs::read_to_string(&out_path) {
             let _ = std::fs::remove_file(&out_path);
             if let Ok(mut partial) = parse_result(&json) {
-                if partial.frames.len() < total_hint {
+                if range.is_none() && partial.frames.len() < total_hint {
                     partial.frames.resize_with(total_hint, Vec::new);
                 }
                 partial.total = partial.frames.len();
