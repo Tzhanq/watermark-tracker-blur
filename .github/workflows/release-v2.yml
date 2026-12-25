@@ -241,7 +241,7 @@ jobs:
             (Get-Content installer.iss -Raw) -replace 'Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"', 'Name: "english"; MessagesFile: "compiler:Default.isl"' |
               Set-Content installer.iss -Encoding utf8
           }
-          & $iscc "/DMyAppVersion=2.7.5" "/DPkgDir=$env:PKG_DIR" installer.iss
+          & $iscc "/DMyAppVersion=2.7.4" "/DPkgDir=$env:PKG_DIR" installer.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
           Get-Item $env:SETUP_NAME | Select-Object Name, Length
 
@@ -250,7 +250,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-        gh release view $env:RELEASE_TAG 2>$null; if ($LASTEXITCODE -ne 0) { gh release create $env:RELEASE_TAG --title "v2.7.5AB区间保画质" --notes "v2.7.5AB区间保画质" }
+          gh release view $env:RELEASE_TAG 2>$null; if ($LASTEXITCODE -ne 0) { gh release create $env:RELEASE_TAG --title "视频水印跟踪区域模糊 v2.7.5" --notes "Windows 64 位便携包与安装包，二选一下载。个人需求定制，体积大是为识别效果，不做精简。`n`n### 1. 新增功能`n1. 新增 64 位安装包，安装到当前用户目录，不用管理员权限，带桌面快捷方式和卸载。`n2. 新增深绿色软件图标，exe、窗口、任务栏、项目首页统一。`n`n### 2. 优化`n1. 便携包与安装包为同一份程序文件，功能完全一致。`n2. 安装版记住上次识别模式，日志写不了时自动退回临时目录。`n`n### 3. 修复问题`n1. 修复便携包漏带 small 识别模型的问题。`n2. 说明：不出 32 位版，识别依赖 onnxruntime、OpenCV 均无 Windows 32 位版，装上也用不了。" }
           gh release upload $env:RELEASE_TAG $env:ZIP_NAME $env:SETUP_NAME --clobber
           # 删除旧分卷附件（不存在就跳过），只保留单个完整 zip
           $assets = gh release view $env:RELEASE_TAG --json assets --jq ".assets[].name"
