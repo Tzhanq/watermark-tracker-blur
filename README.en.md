@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/icons/icon-final.png" width="128" alt="App icon"></p>
+
 <h1 align="center">Video Watermark Tracking Blur</h1>
 
 <p align="center"><a href="README.md">中文</a> &nbsp;|&nbsp; <b>English</b></p>
@@ -8,14 +10,19 @@
 > **📌 Built for personal needs: this software is custom-built for one person's real use, chasing extreme recognition accuracy with no regard for size and no slimming down. It is large because it bundles several large models and a complete runtime — in exchange, you just unzip it and run it, with nothing else to download, install or configure.**
 
 > [!WARNING]
-> **⚠ Note:** Currently provided as a Windows 64-bit portable package (latest on Releases) (unzip and run, no install); other platforms are untested. v1 has a known recognition-accuracy problem on real videos (it can lock onto the wrong place for seconds); v2 is released (see Download) with the recognition design below; still check the anomaly list frame by frame.
+> **⚠ Note:** Currently provided as a Windows 64-bit portable package (unzip and run) and a 64-bit installer (latest on Releases); other platforms are untested. No 32-bit build: the recognition dependencies onnxruntime and OpenCV have no Windows 32-bit builds, so a 32-bit install could not recognise anything. v1 has a known recognition-accuracy problem on real videos (it can lock onto the wrong place for seconds); v2 is released (see Download) with the recognition design below; still check the anomaly list frame by frame.
 
 > [!WARNING]
 > **ⓘ Maintainer wanted:** The author maintains this irregularly; updates may be a long time apart. Contributions are welcome: fork and open a Pull Request, or email tzhanq@126.com to be added as a collaborator.
 
 ## Download
 
-Get the portable package from [Releases](https://github.com/Tzhanq/watermark-tracker-blur/releases), unzip and run. FFmpeg is bundled.
+Pick one from [Releases](https://github.com/Tzhanq/watermark-tracker-blur/releases); FFmpeg is bundled:
+
+1. **Portable 64-bit** (`*-portable.zip`): unzip and run, no install.
+2. **Installer 64-bit** (`*-setup-x64.exe`): installs per-user, no admin rights needed, with desktop shortcut and uninstaller.
+
+No 32-bit build: onnxruntime and OpenCV have no Windows 32-bit builds, so recognition would not work.
 
 ## What it does
 
@@ -41,13 +48,15 @@ When a fixed-text watermark moves at a steady speed or instantly jumps elsewhere
 | Max boxes per frame | Dropdown 1–5, default 1; extra boxes only where several places look like the watermark. Uncertain jump frames may show predicted + new position |
 | Locked box size | Automatic boxes keep your first box size; manual edits win |
 | Partial inference | One character, half a character or one radical still infers the full box; mirrored/flipped text matches too |
+| Backtracking segments | Follows the uniform-speed trajectory; whole-frame search only when lost, then backtracks to the last accurate frame, dual-boxing the frames in between |
+| Small-text blob | When tiny text blurs into a blob, the moving blob is boxed without forcing per-character reading |
 | Anomaly list | Right panel: orange = low score/predicted (deletable), red = unrecognised (must fix); click to jump to that frame |
 | Delete boxes | Click + Delete, right-click, or button; Delete All False Positives removes orange only; Ctrl+Z undo |
-| Manual correction spread | Fix one frame, pick range (0.3–3 s) and direction, click Start Correction |
+| Manual correction | Fix one frame, pick range (±10/20 frames, ±1/1.5/2/3 s) and direction (forward/backward/both), click Start Correction to re-recognise that range, same as Start |
 | Start / Pause / Stop | Pause to preview recognised frames; Stop keeps what is done |
 | Preview keys | Space play/pause, Left/A −1 s, Right/D +1 s (hold for 2×), comma/period frame step, wheel zoom, Space+drag pan |
 | Preview speed | Dropdown frame-by-frame / 0.25–3.0×, default 1.0 |
-| Blur controls | Padding, strength, feathering, corner radius sliders with live preview |
+| Blur controls | Padding, strength, feathering, corner radius sliders; blur shows live only while adjusting on the first frame, other preview frames show the box only, export blurs every frame |
 | Export | Container MP4/MKV/MOV, codec H.264/H.265, bitrate follow-source or fixed quality; original resolution/fps; filename = first five characters + "-模糊"; never overwrites |
 | Log | Single append-only `运行日志.txt` next to the program for diagnosis |
 
@@ -55,15 +64,15 @@ When a fixed-text watermark moves at a steady speed or instantly jumps elsewhere
 
 VM (1.5 cores) figures; real-machine speed per log. No per-frame ground truth, no claim of perfection.
 
-1. **Ultimate extreme test** (34 frames, very faint + jumps): Template 34/34 on the watermark, Hybrid 33/34.
-2. **Original video** (792 frames): Template and Hybrid both 792/792 normal.
-3. **Small-text video** (~75×20 px): Template 60/60 on target in the first 60 frames.
+1. **Ultimate extreme test** (34 frames, very faint + jumps): boxed on the watermark every frame, including dual-box transition frames.
+2. **Small-text video** (1292 frames, full run): Template 1256 normal / 36 suspected, max ~131 ms/frame (VM).
+3. **Final test video** (163 frames, full run): all three modes 154 normal / 9 suspected (dual-box transitions), box follows the watermark after scene cuts.
 
 ![Ultimate extreme test, frame by frame](docs/evidence-ultimate/template-v27-sheet.png)
 
-![Original video 19–25 s](docs/evidence-v25/template-19-25s.png)
+![Small-text video, inaccurate frames](docs/evidence-small-v30/small-bad.png)
 
-![Small-text video](docs/evidence-small/template-v27-sheet.png)
+![Final test video, suspected/transition frames](docs/evidence-final-v2/bad-frames.png)
 
 ## Limitations
 
