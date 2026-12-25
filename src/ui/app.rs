@@ -702,14 +702,22 @@ fn settings_path() -> PathBuf {
     std::env::temp_dir().join("watermark-settings.cfg")
 }
 fn load_technique_idx() -> usize {
-    std::fs::read_to_string(settings_path()).ok()
+    std::fs::read_to_string(settings_path())
+        .or_else(|_| std::fs::read_to_string(std::env::temp_dir().join("watermark-settings.cfg")))
+        .ok()
         .and_then(|t| t.lines().find_map(|l| l.strip_prefix("technique=")).map(|v| v.trim().to_string()))
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|v| *v <= 2)
         .unwrap_or(1) // 默认混合
 }
 fn save_technique_idx(idx: usize) {
-    let _ = std::fs::write(settings_path(), format!("technique={idx}\n"));
+    // 安装版 exe 目录可能只读，写不了退回临时目录，保证记住上次模式
+    if std::fs::write(settings_path(), format!("technique={idx}\n")).is_err() {
+        let _ = std::fs::write(
+            std::env::temp_dir().join("watermark-settings.cfg"),
+            format!("technique={idx}\n"),
+        );
+    }
 }
 
 fn pause_file_path() -> PathBuf {
