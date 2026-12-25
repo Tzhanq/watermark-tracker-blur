@@ -490,6 +490,121 @@ fn propagate_click_prompt(propagate_manual: bool, has_pending: bool) -> Option<&
     }
 }
 
+
+/// 手动修正范围下拉（顺序与 UI 一致）。
+pub const PROPAGATE_RANGE_LABELS: [&str; 6] = [
+    "前后10帧", "前后20帧", "前后1秒", "前后1.5秒", "前后2秒", "前后3秒",
+];
+pub const PROPAGATE_DIR_LABELS: [&str; 3] = ["只向前", "只向后", "前后都改"];
+
+/// 范围下标 -> 单侧帧数。帧档与 fps 无关，秒档按实际 fps 换算。
+fn propagate_span_frames(idx: usize, fps: f64) -> usize {
+    match idx {
+        0 => 10,
+        1 => 20,
+        2 => (fps.max(1.0) * 1.0).round() as usize,
+        3 => (fps.max(1.0) * 1.5).round() as usize,
+        5 => (fps.max(1.0) * 3.0).round() as usize,
+        _ => (fps.max(1.0) * 2.0).round() as usize,
+    }
+}
+
+/// 方向 -> 实际帧区间（含当前帧）：0只向前（往更早帧）1只向后 2前后都改。
+fn propagate_frame_range(frame: usize, span: usize, dir_idx: usize, total: usize) -> (usize, usize) {
+    if total == 0 { return (0, 0); }
+    let last = total - 1;
+    let frame = frame.min(last);
+    match dir_idx {
+        0 => (frame.saturating_sub(span), frame),
+        1 => (frame, (frame + span).min(last)),
+        _ => (frame.saturating_sub(span), (frame + span).min(last)),
+    }
+}
+
+fn primary_box_index(boxes: &[EditBox]) -> Option<usize> {
+    boxes.iter().position(|b| b.kind != BoxKind::FalsePositive).or(if boxes.is_empty() { None } else { Some(0) })
+}
+
+fn median_f32(mut v: Vec<f32>) -> f32 {
+    if v.is_empty() { return 0.0; }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = v.len();
+    if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) * 0.5 }
+}
+
+/// 真正的修正传播：以用户拖好的当前帧框为锚点，按原框轨迹的
+/// 中位匀速（抗单帧乱跳）推算范围内每一帧位置，逐帧重新框：
+/// 疑似框也改、无框帧补框、当前帧必改、手动框大小优先。
+/// 返回 (起始帧, 结束帧, 实际改动帧数, 匀速/帧)。
+fn propagate_manual_boxes(
+    frames: &mut [Vec<EditBox>],
+    frame: usize,
+    corrected: egui::Rect,
+    span: usize,
+    dir_idx: usize,
+    next_id: &mut u64,
+) -> (usize, usize, usize, egui::Vec2) {
+    if frames.is_empty() { return (0, 0, 0, egui::Vec2::ZERO); }
+    let frame = frame.min(frames.len() - 1);
+    let (lo, hi) = propagate_frame_range(frame, span, dir_idx, frames.len());
+    // 匀速估计：区间内相邻帧主框位移的中位数（当前帧已是修正位，
+    // 与邻帧的差含修正量，剔除涉及当前帧的两对，避免污染速度）
+    let (mut dxs, mut dys) = (Vec::new(), Vec::new());
+    for fi in lo..hi {
+        if fi == frame || fi + 1 == frame { continue; }
+        if let (Some(a), Some(b)) = (
+            primary_box_index(&frames[fi]).map(|i| frames[fi][i].rect.min),
+            primary_box_index(&frames[fi + 1]).map(|i| frames[fi + 1][i].rect.min),
+        ) {
+            dxs.push(b.x - a.x);
+            dys.push(b.y - a.y);
+        }
+    }
+    let vel = egui::vec2(median_f32(dxs), median_f32(dys));
+    let mut changed = 0usize;
+    for fi in lo..=hi {
+        let dt = fi as f32 - frame as f32;
+        let min = egui::pos2(
+            (corrected.left() + vel.x * dt).clamp(-0.2, 1.0),
+            (corrected.top() + vel.y * dt).clamp(-0.2, 1.0),
+        );
+        let target = egui::Rect::from_min_size(min, corrected.size());
+        let boxes = &mut frames[fi];
+        let before: Vec<(egui::Rect, BoxKind)> = boxes.iter().map(|b| (b.rect, b.kind)).collect();
+        match primary_box_index(boxes) {
+            None => {
+                let id = *next_id; *next_id += 1;
+                boxes.push(EditBox { id, rect: target, kind: BoxKind::Manual });
+            }
+            Some(main) => {
+                let shift = target.min - boxes[main].rect.min;
+                let mut kept = Vec::with_capacity(boxes.len());
+                for (i, mut b) in boxes.drain(..).enumerate() {
+                    if i == main {
+                        b.rect = target;
+                        b.kind = BoxKind::Manual;
+                        kept.push(b);
+                    } else if b.kind == BoxKind::FalsePositive {
+                        // 疑似/预测框已被手动重框取代，不留旧位置假框
+                        continue;
+                    } else {
+                        b.rect = egui::Rect::from_min_size(b.rect.min + shift, corrected.size());
+                        kept.push(b);
+                    }
+                }
+                *boxes = kept;
+            }
+        }
+        let after: Vec<(egui::Rect, BoxKind)> = boxes.iter().map(|b| (b.rect, b.kind)).collect();
+        if before.len() != after.len()
+            || before.iter().zip(&after).any(|(a, b)| a.1 != b.1 || (a.0.min - b.0.min).length() > 0.0005 || (a.0.size() - b.0.size()).length() > 0.0005)
+        {
+            changed += 1;
+        }
+    }
+    (lo, hi, changed, vel)
+}
+
 /// 删单个框的状态联动：删疑似框后无框 -> Resolved（橙条消失不转红）；
 /// 删可信/手动框后无框 -> 解除 Resolved，回到红色未识别（必须处理）。
 fn delete_box_from(
@@ -699,8 +814,8 @@ pub struct App {
     passes_idx: usize,    // 0..4 = 1..5遍
     max_boxes_idx: usize, // 0..4 = 每帧最多1..5框，默认0=1框
     propagate_manual: bool, // 手动改一帧前后重新框选
-    propagate_idx: usize, // 0..5 = 前后0.3/0.5/1/1.5/2/3秒，默认4=2秒
-    pending_manual: Option<(usize, egui::Vec2, egui::Vec2)>, // 待传播(帧,位移,手动框大小)
+    propagate_idx: usize, // 0..5 = 前后10帧/20帧/1秒/1.5秒/2秒/3秒，默认4=前后2秒
+    pending_manual: Option<(usize, egui::Rect)>, // 待传播(帧,用户拖好的修正框)
     propagate_dir_idx: usize, // 0只向前 1只向后 2前后都改(默认)
     rec_paused: bool,
     /// 本轮识别已合并进预览的帧数（增量结果）：暂停时这些帧的框可预览，
@@ -1429,33 +1544,25 @@ impl App {
     }
 
     fn apply_manual_propagation(&mut self) {
-        let Some((frame, delta, manual_size)) = self.pending_manual.take() else { return };
+        let Some((frame, corrected)) = self.pending_manual.take() else { return };
         self.push_undo();
-        let secs = [0.3f64, 0.5, 1.0, 1.5, 2.0, 3.0][self.propagate_idx.min(5)];
-        let span = (self.fps.max(1.0) * secs).round() as usize;
-        // 方向：只向前=当前帧往前，只向后=当前帧往后，前后都改；当前帧无论如何都改
-        let (lo, hi) = match self.propagate_dir_idx {
-            0 => (frame.saturating_sub(span), frame),
-            1 => (frame, (frame + span).min(self.frames.len().saturating_sub(1))),
-            _ => (frame.saturating_sub(span), (frame + span).min(self.frames.len().saturating_sub(1))),
-        };
-        for fi in lo..=hi {
-            if fi == frame { continue; }
-            for bb in self.frames[fi].iter_mut() {
-                if bb.kind != BoxKind::FalsePositive {
-                    // 手动框大小优先（大或小都听用户的），覆盖自动识别大小
-                    let size = manual_size;
-                    let min = egui::pos2(
-                        (bb.rect.left() + delta.x).clamp(-0.2, 1.0),
-                        (bb.rect.top() + delta.y).clamp(-0.2, 1.0),
-                    );
-                    bb.rect = egui::Rect::from_min_size(min, size);
-                    bb.kind = BoxKind::Manual;
-                }
-            }
-        }
-        crate::log::log(&format!("手动修正传播: 帧{frame} 前后{secs}秒 ({lo}-{hi}) 位移={:.3},{:.3}", delta.x, delta.y));
-        self.status = format!("已对前后{secs}秒按修正位置重新框选（Ctrl+Z可撤销）。");
+        let span = propagate_span_frames(self.propagate_idx, self.fps);
+        let label = PROPAGATE_RANGE_LABELS[self.propagate_idx.min(5)];
+        let dir = PROPAGATE_DIR_LABELS[self.propagate_dir_idx.min(2)];
+        let (lo, hi, changed, vel) = propagate_manual_boxes(
+            &mut self.frames, frame, corrected, span, self.propagate_dir_idx, &mut self.next_id,
+        );
+        // 传播后当前帧主框保持选中，方便立刻核对/撤销
+        self.selected = self.frames.get(frame)
+            .and_then(|bs| primary_box_index(bs).map(|i| bs[i].id));
+        crate::log::log(&format!(
+            "手动修正传播: 锚帧{frame} {label} {dir} 区间{lo}-{hi} 改{changed}帧 匀速={:.5},{:.5}/帧 锚框={:.4},{:.4} {:.4}x{:.4}",
+            vel.x, vel.y, corrected.left(), corrected.top(), corrected.width(), corrected.height()
+        ));
+        self.status = format!(
+            "已修正：{label}（{dir}）第{}–{}帧重新框选，实际改{changed}帧（Ctrl+Z可撤销）。",
+            lo + 1, hi + 1
+        );
     }
 
     fn current_rec_params(&self) -> RecParams {
@@ -2333,8 +2440,8 @@ impl App {
             (140.0, 558.0, 92.0, &["H.264", "H.265"], self.codec_idx),
             (244.0, 558.0, 92.0, &["跟随源", "固定质量"], self.bitrate_idx),
             (268.0, 318.0, 68.0, &["1 框", "2 框", "3 框", "4 框", "5 框"], self.max_boxes_idx),
-            (1372.0, 250.0, 148.0, &["前后 0.3 秒", "前后 0.5 秒", "前后 1 秒", "前后 1.5 秒", "前后 2 秒", "前后 3 秒"], self.propagate_idx),
-            (1532.0, 250.0, 152.0, &["只向前", "只向后", "前后都改"], self.propagate_dir_idx),
+            (1372.0, 250.0, 148.0, &PROPAGATE_RANGE_LABELS, self.propagate_idx),
+            (1532.0, 250.0, 152.0, &PROPAGATE_DIR_LABELS, self.propagate_dir_idx),
             (1196.0, 852.0, 120.0, &SPEED_LABELS, self.speed_idx),
         ];
         let (x, y, w, options, current) = specs[open.min(8)];
@@ -3060,14 +3167,15 @@ impl App {
         let primary_released = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
         if primary_released {
             // 手动修正只记录待传播，点「开始修正」才对前后范围重新框选
-            if self.propagate_manual && self.recognized() {
+            if self.recognized() {
                 if let Some((id, _, _, start_rect)) = self.drag_box {
                     let frame = self.current_frame;
-                    if let Some(b) = self.frames[frame].iter().find(|b| b.id == id) {
-                        let delta = b.rect.min - start_rect.min;
-                        if delta.length() > 0.0005 {
-                            self.pending_manual = Some((frame, delta, b.rect.size()));
-                            self.status = "已修正本帧，选好前后范围后点「开始修正」。".to_string();
+                    if let Some(b) = self.frames[frame].iter_mut().find(|b| b.id == id) {
+                        if (b.rect.min - start_rect.min).length() > 0.0005 {
+                            b.kind = BoxKind::Manual;
+                            let corrected = b.rect;
+                            self.pending_manual = Some((frame, corrected));
+                            self.status = "已修正本帧，选好范围和方向后点「开始修正」。".to_string();
                         }
                     }
                 }
@@ -3093,7 +3201,8 @@ impl App {
                         self.status = "已框住水印，正在识别文字…".to_string();
                         self.start_first_frame_ocr();
                     } else {
-                        self.status = "已手动补框（Ctrl+Z 可撤销）。".to_string();
+                        self.pending_manual = Some((frame, n));
+                        self.status = "已手动补框，选好范围和方向后点「开始修正」传播（Ctrl+Z 可撤销）。".to_string();
                     }
                 }
             }
@@ -3266,11 +3375,11 @@ impl App {
         if self.checkbox(ui, l, "propagate", 1372.0, 218.0, "手动改一帧重新框", self.propagate_manual, pal.text, pal) {
             self.propagate_manual = !self.propagate_manual;
         }
-        let prop_ranges = ["前后 0.3 秒", "前后 0.5 秒", "前后 1 秒", "前后 1.5 秒", "前后 2 秒", "前后 3 秒"];
+        let prop_ranges = PROPAGATE_RANGE_LABELS;
         if self.dropdown_enabled(ui, l, pal, 6, l.r(1372.0, 250.0, 1520.0, 286.0), prop_ranges[self.propagate_idx.min(5)], self.propagate_manual) {
             self.open_dropdown = if self.open_dropdown == Some(6) { None } else { Some(6) };
         }
-        let prop_dirs = ["只向前", "只向后", "前后都改"];
+        let prop_dirs = PROPAGATE_DIR_LABELS;
         if self.dropdown_enabled(ui, l, pal, 7, l.r(1532.0, 250.0, 1684.0, 286.0), prop_dirs[self.propagate_dir_idx.min(2)], self.propagate_manual) {
             self.open_dropdown = if self.open_dropdown == Some(7) { None } else { Some(7) };
         }
@@ -3721,6 +3830,66 @@ mod tests {
         // 没勾选手动修正：提示先勾选
         let prompt = propagate_click_prompt(false, true).expect("未勾选应提示");
         assert!(prompt.contains("勾选"), "{prompt}");
+    }
+
+
+    #[test]
+    fn propagate_ranges_frames_and_seconds() {
+        assert_eq!(PROPAGATE_RANGE_LABELS, ["前后10帧", "前后20帧", "前后1秒", "前后1.5秒", "前后2秒", "前后3秒"]);
+        assert_eq!(propagate_span_frames(0, 30.0), 10);
+        assert_eq!(propagate_span_frames(1, 30.0), 20);
+        assert_eq!(propagate_span_frames(2, 30.0), 30);
+        assert_eq!(propagate_span_frames(3, 30.0), 45);
+        assert_eq!(propagate_span_frames(4, 30.0), 60);
+        assert_eq!(propagate_span_frames(5, 24.0), 72);
+        // 方向区间都含当前帧，边界截断
+        assert_eq!(propagate_frame_range(50, 10, 0, 100), (40, 50));
+        assert_eq!(propagate_frame_range(50, 10, 1, 100), (50, 60));
+        assert_eq!(propagate_frame_range(50, 10, 2, 100), (40, 60));
+        assert_eq!(propagate_frame_range(3, 10, 2, 100), (0, 13));
+        assert_eq!(propagate_frame_range(97, 10, 2, 100), (87, 99));
+    }
+
+    #[test]
+    fn propagate_reboxes_suspected_empty_and_current_by_uniform_velocity() {
+        // 60帧：原框匀速右移0.002/帧但整体偏上0.05；第35帧只有疑似框，
+        // 第36帧无框，第40帧用户拖到正确位(0.50,0.60)尺寸改手动大小
+        let mut frames: Vec<Vec<EditBox>> = (0..60).map(|i| vec![EditBox {
+            id: i as u64 + 1,
+            rect: egui::Rect::from_min_size(egui::pos2(0.42 + 0.002 * i as f32, 0.55), egui::vec2(0.10, 0.04)),
+            kind: if i == 35 { BoxKind::FalsePositive } else { BoxKind::Watermark },
+        }]).collect();
+        frames[36].clear();
+        frames[40][0].rect = egui::Rect::from_min_size(egui::pos2(0.50, 0.60), egui::vec2(0.12, 0.05));
+        let before: Vec<Option<egui::Pos2>> = frames.iter().map(|bs| bs.first().map(|b| b.rect.min)).collect();
+        let mut next_id = 1000;
+        let corrected = frames[40][0].rect;
+        let (lo, hi, changed, vel) = propagate_manual_boxes(
+            &mut frames, 40, corrected, 10, 2, &mut next_id,
+        );
+        assert_eq!((lo, hi), (30, 50));
+        assert!((vel.x - 0.002).abs() < 1e-6 && vel.y.abs() < 1e-6, "vel={vel:?}");
+        assert_eq!(changed, 21, "区间21帧全应实际改动");
+        // 当前帧必改且保留手动大小；前后按匀速推算
+        assert_eq!(frames[40][0].rect.min, egui::pos2(0.50, 0.60));
+        assert!((frames[40][0].rect.size() - egui::vec2(0.12, 0.05)).length() < 1e-6);
+        assert!((frames[30][0].rect.left() - 0.48).abs() < 1e-6);
+        assert!((frames[50][0].rect.left() - 0.52).abs() < 1e-6);
+        for i in 30..=50 {
+            assert_eq!(frames[i].len(), 1, "帧{i}应有且只有一个重框");
+            assert_eq!(frames[i][0].kind, BoxKind::Manual, "帧{i}");
+            assert!((frames[i][0].rect.top() - 0.60).abs() < 1e-6, "帧{i}疑似/无框也必须改到修正轨迹");
+        }
+        // 区间外不动
+        assert_eq!(frames[29][0].rect.min, before[29].unwrap());
+        assert_eq!(frames[51][0].rect.min, before[51].unwrap());
+        // 只向前 / 只向后
+        let mut f2 = frames.clone();
+        let c2 = f2[40][0].rect;
+        let (lo, hi, _, _) = propagate_manual_boxes(&mut f2, 40, c2, 20, 0, &mut next_id);
+        assert_eq!((lo, hi), (20, 40));
+        let (lo, hi, _, _) = propagate_manual_boxes(&mut f2, 40, c2, 20, 1, &mut next_id);
+        assert_eq!((lo, hi), (40, 59));
     }
 
     // ---- 暂停预览已识别框 ----
