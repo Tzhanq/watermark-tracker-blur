@@ -13,7 +13,7 @@ use crate::io::ffmpeg::{find_ffmpeg, probe, VideoInfo};
 use crate::ui::preview::{PreviewEngine, PreviewFrame};
 use crate::io::pipeline::{export_with_boxes, ExportOptions, ExportReport, ProcessError};
 use crate::io::ffmpeg::{BitrateMode, VideoCodec};
-use crate::io::recognize::{first_frame_ocr, recognize_video_with_options, warmup_ocr, write_crop_bmp, RecognitionResult};
+use crate::io::recognize::{first_frame_ocr, recognize_range_with_options, recognize_video_with_options, warmup_ocr, write_crop_bmp, RecognitionResult};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -509,14 +509,14 @@ fn propagate_span_frames(idx: usize, fps: f64) -> usize {
     }
 }
 
-/// 方向 -> 实际帧区间（含当前帧）：0只向前（往更早帧）1只向后 2前后都改。
+/// 方向 -> 实际帧区间（含当前帧）：0只向前（未来帧）1只向后（过去帧）2前后都算。
 fn propagate_frame_range(frame: usize, span: usize, dir_idx: usize, total: usize) -> (usize, usize) {
     if total == 0 { return (0, 0); }
     let last = total - 1;
     let frame = frame.min(last);
     match dir_idx {
-        0 => (frame.saturating_sub(span), frame),
-        1 => (frame, (frame + span).min(last)),
+        0 => (frame, (frame + span).min(last)),
+        1 => (frame.saturating_sub(span), frame),
         _ => (frame.saturating_sub(span), (frame + span).min(last)),
     }
 }
@@ -525,84 +525,53 @@ fn primary_box_index(boxes: &[EditBox]) -> Option<usize> {
     boxes.iter().position(|b| b.kind != BoxKind::FalsePositive).or(if boxes.is_empty() { None } else { Some(0) })
 }
 
-fn median_f32(mut v: Vec<f32>) -> f32 {
-    if v.is_empty() { return 0.0; }
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = v.len();
-    if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) * 0.5 }
-}
-
-/// 真正的修正传播：以用户拖好的当前帧框为锚点，按原框轨迹的
-/// 中位匀速（抗单帧乱跳）推算范围内每一帧位置，逐帧重新框：
-/// 疑似框也改、无框帧补框、当前帧必改、手动框大小优先。
-/// 返回 (起始帧, 结束帧, 实际改动帧数, 匀速/帧)。
-fn propagate_manual_boxes(
+/// 修正重识别结果合并：只替换 lo..=hi 范围内帧，范围外不动；
+/// 锚帧保留用户修正框原样（Manual）；其余帧用重识别候选位置、
+/// 手动框大小；候选为空保留旧框不冒充。返回实际改动帧数。
+fn apply_correction_result(
     frames: &mut [Vec<EditBox>],
-    frame: usize,
+    res: &RecognitionResult,
+    lo: usize,
+    hi: usize,
+    anchor_frame: usize,
     corrected: egui::Rect,
-    span: usize,
-    dir_idx: usize,
+    vw: f32,
+    vh: f32,
     next_id: &mut u64,
-) -> (usize, usize, usize, egui::Vec2) {
-    if frames.is_empty() { return (0, 0, 0, egui::Vec2::ZERO); }
-    let frame = frame.min(frames.len() - 1);
-    let (lo, hi) = propagate_frame_range(frame, span, dir_idx, frames.len());
-    // 匀速估计：区间内相邻帧主框位移的中位数（当前帧已是修正位，
-    // 与邻帧的差含修正量，剔除涉及当前帧的两对，避免污染速度）
-    let (mut dxs, mut dys) = (Vec::new(), Vec::new());
-    for fi in lo..hi {
-        if fi == frame || fi + 1 == frame { continue; }
-        if let (Some(a), Some(b)) = (
-            primary_box_index(&frames[fi]).map(|i| frames[fi][i].rect.min),
-            primary_box_index(&frames[fi + 1]).map(|i| frames[fi + 1][i].rect.min),
-        ) {
-            dxs.push(b.x - a.x);
-            dys.push(b.y - a.y);
-        }
-    }
-    let vel = egui::vec2(median_f32(dxs), median_f32(dys));
+) -> usize {
     let mut changed = 0usize;
-    for fi in lo..=hi {
-        let dt = fi as f32 - frame as f32;
-        let min = egui::pos2(
-            (corrected.left() + vel.x * dt).clamp(-0.2, 1.0),
-            (corrected.top() + vel.y * dt).clamp(-0.2, 1.0),
-        );
-        let target = egui::Rect::from_min_size(min, corrected.size());
-        let boxes = &mut frames[fi];
-        let before: Vec<(egui::Rect, BoxKind)> = boxes.iter().map(|b| (b.rect, b.kind)).collect();
-        match primary_box_index(boxes) {
-            None => {
-                let id = *next_id; *next_id += 1;
-                boxes.push(EditBox { id, rect: target, kind: BoxKind::Manual });
-            }
-            Some(main) => {
-                let shift = target.min - boxes[main].rect.min;
-                let mut kept = Vec::with_capacity(boxes.len());
-                for (i, mut b) in boxes.drain(..).enumerate() {
-                    if i == main {
-                        b.rect = target;
-                        b.kind = BoxKind::Manual;
-                        kept.push(b);
-                    } else if b.kind == BoxKind::FalsePositive {
-                        // 疑似/预测框已被手动重框取代，不留旧位置假框
-                        continue;
-                    } else {
-                        b.rect = egui::Rect::from_min_size(b.rect.min + shift, corrected.size());
-                        kept.push(b);
+    for fi in lo..=hi.min(frames.len().saturating_sub(1)) {
+        let new_boxes: Vec<EditBox> = if fi == anchor_frame {
+            let id = *next_id; *next_id += 1;
+            vec![EditBox { id, rect: corrected, kind: BoxKind::Manual }]
+        } else {
+            match res.frames.get(fi) {
+                Some(cands) if !cands.is_empty() => cands.iter().map(|c| {
+                    let id = *next_id; *next_id += 1;
+                    EditBox {
+                        id,
+                        rect: egui::Rect::from_min_size(
+                            egui::pos2(c.rect.x / vw, c.rect.y / vh), corrected.size()),
+                        kind: if c.suspected { BoxKind::FalsePositive } else { BoxKind::Watermark },
                     }
-                }
-                *boxes = kept;
+                }).collect(),
+                _ => continue,
             }
-        }
-        let after: Vec<(egui::Rect, BoxKind)> = boxes.iter().map(|b| (b.rect, b.kind)).collect();
+        };
+        let before: Vec<(egui::Rect, BoxKind)> =
+            frames[fi].iter().map(|b| (b.rect, b.kind)).collect();
+        let after: Vec<(egui::Rect, BoxKind)> =
+            new_boxes.iter().map(|b| (b.rect, b.kind)).collect();
         if before.len() != after.len()
-            || before.iter().zip(&after).any(|(a, b)| a.1 != b.1 || (a.0.min - b.0.min).length() > 0.0005 || (a.0.size() - b.0.size()).length() > 0.0005)
+            || before.iter().zip(&after).any(|(a, b)| a.1 != b.1
+                || (a.0.min - b.0.min).length() > 0.0005
+                || (a.0.size() - b.0.size()).length() > 0.0005)
         {
             changed += 1;
         }
+        frames[fi] = new_boxes;
     }
-    (lo, hi, changed, vel)
+    changed
 }
 
 /// 删单个框的状态联动：删疑似框后无框 -> Resolved（橙条消失不转红）；
@@ -699,6 +668,16 @@ struct SharedState {
     progress: (u64, u64),
     result: Option<Result<ExportReport, String>>,
     running: bool,
+}
+
+/// 进行中的修正重识别（范围+锚帧+修正框），完成时只合并范围内帧。
+struct CorrectionRun {
+    lo: usize,
+    hi: usize,
+    anchor_frame: usize,
+    corrected: egui::Rect,
+    label: &'static str,
+    dir: &'static str,
 }
 
 #[derive(Default)]
@@ -815,8 +794,9 @@ pub struct App {
     max_boxes_idx: usize, // 0..4 = 每帧最多1..5框，默认0=1框
     propagate_manual: bool, // 手动改一帧前后重新框选
     propagate_idx: usize, // 0..5 = 前后10帧/20帧/1秒/1.5秒/2秒/3秒，默认4=前后2秒
-    pending_manual: Option<(usize, egui::Rect)>, // 待传播(帧,用户拖好的修正框)
-    propagate_dir_idx: usize, // 0只向前 1只向后 2前后都改(默认)
+    pending_manual: Option<(usize, egui::Rect)>, // 待修正(帧,用户拖好的修正框)
+    correction_run: Option<CorrectionRun>, // 进行中的修正重识别
+    propagate_dir_idx: usize, // 0只向前(未来) 1只向后(过去) 2前后都算(默认)
     rec_paused: bool,
     /// 本轮识别已合并进预览的帧数（增量结果）：暂停时这些帧的框可预览，
     /// 暂停不清空；未识别到的帧不显示旧结果冒充新结果
@@ -913,6 +893,7 @@ impl Default for App {
             propagate_manual: true,
             propagate_idx: 4,
             pending_manual: None,
+            correction_run: None,
             propagate_dir_idx: 2,
             rec_paused: false,
             rec_partial_applied: 0,
@@ -1526,6 +1507,8 @@ impl App {
         self.phase = Phase::Idle;
         self.rec_params_snapshot = None;
         self.rec_partial_applied = 0;
+        self.correction_run = None;
+        self.pending_manual = None;
         self.rec_paused = false;
         self.phase_started = None;
         self.pause_playing();
@@ -1543,26 +1526,105 @@ impl App {
         self.status = "已清除视频，可重新选择或拖入。".to_string();
     }
 
+    /// 开始修正 = 开始识别，只限所选范围+方向：以修正帧修正框为
+    /// 模板/种子，在范围内重新识别框选（不是平移旧框）。
+    /// 只向前=未来帧，只向后=过去帧，前后都算=两边。
     fn apply_manual_propagation(&mut self) {
         let Some((frame, corrected)) = self.pending_manual.take() else { return };
-        self.push_undo();
+        if let Some(hint) = recognition_text_gate(self.technique_idx, &self.text) {
+            self.pending_manual = Some((frame, corrected));
+            self.status = hint.to_string();
+            return;
+        }
+        let (Some(path), Some(info)) = (self.input_path.clone(), self.info.clone()) else {
+            self.pending_manual = Some((frame, corrected));
+            self.status = "请先导入视频，再开始修正。".to_string();
+            return;
+        };
         let span = propagate_span_frames(self.propagate_idx, self.fps);
         let label = PROPAGATE_RANGE_LABELS[self.propagate_idx.min(5)];
         let dir = PROPAGATE_DIR_LABELS[self.propagate_dir_idx.min(2)];
-        let (lo, hi, changed, vel) = propagate_manual_boxes(
-            &mut self.frames, frame, corrected, span, self.propagate_dir_idx, &mut self.next_id,
+        let (lo, hi) = propagate_frame_range(frame, span, self.propagate_dir_idx, self.frames.len());
+        let anchor = ImgRect::new(
+            corrected.left() * info.width as f32,
+            corrected.top() * info.height as f32,
+            corrected.width() * info.width as f32,
+            corrected.height() * info.height as f32,
         );
-        // 传播后当前帧主框保持选中，方便立刻核对/撤销
-        self.selected = self.frames.get(frame)
-            .and_then(|bs| primary_box_index(bs).map(|i| bs[i].id));
+        self.cancel.store(false, Ordering::Relaxed);
+        {
+            let mut r = self.rec_shared.lock().unwrap();
+            r.running = true;
+            r.result = None;
+            r.partial = None;
+            r.progress = (0, hi + 1 - lo);
+        }
+        // 修正期间旧框全部可见，完成才替换范围内帧
+        self.rec_partial_applied = self.total_frames;
+        let shared = self.rec_shared.clone();
+        let cancel = self.cancel.clone();
+        let text = self.text.trim().to_string();
+        let technique = ["template", "hybrid", "ocr"][self.technique_idx.min(2)].to_string();
+        let ocr_passes = if self.technique_idx == 0 { 0 } else { (self.passes_idx.min(4) + 1) as u32 };
+        let max_boxes = (self.max_boxes_idx.min(4) + 1) as u32;
+        let pause_file = pause_file_path();
+        let _ = std::fs::remove_file(&pause_file);
+        self.rec_paused = false;
+        std::thread::spawn(move || {
+            let sp = shared.clone();
+            let progress = move |done: usize, total: usize| {
+                if let Ok(mut r) = sp.lock() {
+                    r.progress = (done, total);
+                }
+            };
+            let result = recognize_range_with_options(
+                &path, &text, anchor, lo, hi, frame, &technique, ocr_passes,
+                max_boxes, Some(&pause_file), &progress, &cancel);
+            if let Ok(mut r) = shared.lock() {
+                r.running = false;
+                r.result = Some(result);
+            }
+        });
+        self.correction_run = Some(CorrectionRun {
+            lo, hi, anchor_frame: frame, corrected, label, dir,
+        });
         crate::log::log(&format!(
-            "手动修正传播: 锚帧{frame} {label} {dir} 区间{lo}-{hi} 改{changed}帧 匀速={:.5},{:.5}/帧 锚框={:.4},{:.4} {:.4}x{:.4}",
-            vel.x, vel.y, corrected.left(), corrected.top(), corrected.width(), corrected.height()
-        ));
+            "开始修正重识别: 锚帧{frame} {label} {dir} 区间{lo}-{hi} 锚框={:.0},{:.0},{:.0},{:.0}",
+            anchor.x, anchor.y, anchor.w, anchor.h));
+        self.phase = Phase::Recognizing;
+        self.phase_started = Some(Instant::now());
         self.status = format!(
-            "已修正：{label}（{dir}）第{}–{}帧重新框选，实际改{changed}帧（Ctrl+Z可撤销）。",
-            lo + 1, hi + 1
-        );
+            "修正识别中…{label}（{dir}）第{}–{}帧重新识别 0/{} 帧",
+            lo + 1, hi + 1, hi + 1 - lo);
+    }
+
+    fn finish_correction_result(&mut self, res: RecognitionResult, run: CorrectionRun) {
+        let info = self.info.clone();
+        self.push_undo();
+        let (vw, vh) = info.as_ref()
+            .map(|i| (i.width as f32, i.height as f32)).unwrap_or((1.0, 1.0));
+        let mut next_id = self.next_id;
+        let changed = apply_correction_result(
+            &mut self.frames, &res, run.lo, run.hi, run.anchor_frame,
+            run.corrected, vw, vh, &mut next_id);
+        self.next_id = next_id;
+        // 范围内旧误报删除记录失效，异常按新框重算
+        self.removed_fp.retain(|(fi, _)| *fi < run.lo || *fi > run.hi);
+        self.fp_deleted_frames.retain(|fi| *fi < run.lo || *fi > run.hi);
+        if self.removed_fp.is_empty() {
+            self.delete_all_fp = false;
+            self.fp_delete_applied = false;
+        }
+        self.selected = self.frames.get(run.anchor_frame)
+            .and_then(|bs| primary_box_index(bs).map(|i| bs[i].id));
+        self.phase = Phase::Recognized;
+        self.phase_started = None;
+        self.rec_paused = false;
+        crate::log::log(&format!(
+            "修正重识别完成: 区间{}-{} 实际改{changed}帧", run.lo, run.hi));
+        self.status = format!(
+            "已修正：{}（{}）第{}–{}帧重新识别，实际改{changed}帧（Ctrl+Z可撤销）。",
+            run.label, run.dir, run.lo + 1, run.hi + 1);
     }
 
     fn current_rec_params(&self) -> RecParams {
@@ -1647,7 +1709,7 @@ impl App {
         };
         // 增量已识别帧合并进预览（含暂停期间刚落盘的部分）；
         // 只追加新帧，暂停预览的框不被冲掉，暂停不清空已识别结果
-        if self.phase == Phase::Recognizing {
+        if self.phase == Phase::Recognizing && self.correction_run.is_none() {
             if let Some(partial) = partial {
                 if partial.frames.len() > self.rec_partial_applied {
                     let (vw, vh) = self
@@ -1671,7 +1733,12 @@ impl App {
             }
         }
         if self.phase == Phase::Recognizing && taken.is_none() {
-            self.status = if self.rec_paused {
+            self.status = if let Some(run) = &self.correction_run {
+                format!(
+                    "修正识别中…{}（{}）第{}–{}帧重新识别 {}/{} 帧",
+                    run.label, run.dir, run.lo + 1, run.hi + 1,
+                    progress.0.min(progress.1), progress.1)
+            } else if self.rec_paused {
                 format!(
                     "识别已暂停（已识别 {}/{} 帧）：可拖进度条/逐帧预览已识别框，点继续识别恢复。",
                     progress.0, progress.1
@@ -1685,10 +1752,18 @@ impl App {
         }
         if let Some(result) = taken {
             match result {
-                Ok(res) => self.finish_recognition_result(res),
+                Ok(res) => match self.correction_run.take() {
+                    Some(run) => self.finish_correction_result(res, run),
+                    None => self.finish_recognition_result(res),
+                },
                 Err(e) => {
                     crate::log::log(&format!("识别失败: {e}"));
-                    self.phase = Phase::Idle;
+                    // 修正失败恢复已识别状态，旧框不动
+                    self.phase = if self.correction_run.take().is_some() {
+                        Phase::Recognized
+                    } else {
+                        Phase::Idle
+                    };
                     self.phase_started = None;
                     self.rec_paused = false;
                     self.status = e;
@@ -3842,54 +3917,49 @@ mod tests {
         assert_eq!(propagate_span_frames(3, 30.0), 45);
         assert_eq!(propagate_span_frames(4, 30.0), 60);
         assert_eq!(propagate_span_frames(5, 24.0), 72);
-        // 方向区间都含当前帧，边界截断
-        assert_eq!(propagate_frame_range(50, 10, 0, 100), (40, 50));
-        assert_eq!(propagate_frame_range(50, 10, 1, 100), (50, 60));
+        // 方向区间都含当前帧，边界截断；只向前=未来，只向后=过去
+        assert_eq!(propagate_frame_range(50, 10, 0, 100), (50, 60));
+        assert_eq!(propagate_frame_range(50, 10, 1, 100), (40, 50));
         assert_eq!(propagate_frame_range(50, 10, 2, 100), (40, 60));
         assert_eq!(propagate_frame_range(3, 10, 2, 100), (0, 13));
         assert_eq!(propagate_frame_range(97, 10, 2, 100), (87, 99));
     }
 
     #[test]
-    fn propagate_reboxes_suspected_empty_and_current_by_uniform_velocity() {
-        // 60帧：原框匀速右移0.002/帧但整体偏上0.05；第35帧只有疑似框，
-        // 第36帧无框，第40帧用户拖到正确位(0.50,0.60)尺寸改手动大小
+    fn correction_merge_only_range_anchor_manual() {
+        use crate::io::recognize::Candidate;
+        // 60帧旧框全错位；修正锚帧40，用户框(0.50,0.60)手动大小
         let mut frames: Vec<Vec<EditBox>> = (0..60).map(|i| vec![EditBox {
             id: i as u64 + 1,
-            rect: egui::Rect::from_min_size(egui::pos2(0.42 + 0.002 * i as f32, 0.55), egui::vec2(0.10, 0.04)),
-            kind: if i == 35 { BoxKind::FalsePositive } else { BoxKind::Watermark },
+            rect: egui::Rect::from_min_size(egui::pos2(0.10, 0.10), egui::vec2(0.10, 0.04)),
+            kind: BoxKind::Watermark,
         }]).collect();
-        frames[36].clear();
-        frames[40][0].rect = egui::Rect::from_min_size(egui::pos2(0.50, 0.60), egui::vec2(0.12, 0.05));
-        let before: Vec<Option<egui::Pos2>> = frames.iter().map(|bs| bs.first().map(|b| b.rect.min)).collect();
-        let mut next_id = 1000;
-        let corrected = frames[40][0].rect;
-        let (lo, hi, changed, vel) = propagate_manual_boxes(
-            &mut frames, 40, corrected, 10, 2, &mut next_id,
-        );
-        assert_eq!((lo, hi), (30, 50));
-        assert!((vel.x - 0.002).abs() < 1e-6 && vel.y.abs() < 1e-6, "vel={vel:?}");
-        assert_eq!(changed, 21, "区间21帧全应实际改动");
-        // 当前帧必改且保留手动大小；前后按匀速推算
-        assert_eq!(frames[40][0].rect.min, egui::pos2(0.50, 0.60));
-        assert!((frames[40][0].rect.size() - egui::vec2(0.12, 0.05)).length() < 1e-6);
-        assert!((frames[30][0].rect.left() - 0.48).abs() < 1e-6);
-        assert!((frames[50][0].rect.left() - 0.52).abs() < 1e-6);
-        for i in 30..=50 {
-            assert_eq!(frames[i].len(), 1, "帧{i}应有且只有一个重框");
-            assert_eq!(frames[i][0].kind, BoxKind::Manual, "帧{i}");
-            assert!((frames[i][0].rect.top() - 0.60).abs() < 1e-6, "帧{i}疑似/无框也必须改到修正轨迹");
+        let before: Vec<egui::Pos2> = frames.iter().map(|bs| bs[0].rect.min).collect();
+        // 重识别结果（绝对帧号索引）：30..=50 新位置，锚帧结果故意不同
+        let mut res = RecognitionResult::default();
+        res.frames = vec![Vec::new(); 60];
+        for fi in 30..=50 {
+            res.frames[fi] = vec![Candidate {
+                rect: ImgRect::new(480.0 + 2.0 * (fi as f32 - 40.0), 600.0, 75.0, 20.0),
+                score: 0.9, suspected: fi == 35, source: "template-blob".into(),
+            }];
         }
-        // 区间外不动
-        assert_eq!(frames[29][0].rect.min, before[29].unwrap());
-        assert_eq!(frames[51][0].rect.min, before[51].unwrap());
-        // 只向前 / 只向后
-        let mut f2 = frames.clone();
-        let c2 = f2[40][0].rect;
-        let (lo, hi, _, _) = propagate_manual_boxes(&mut f2, 40, c2, 20, 0, &mut next_id);
-        assert_eq!((lo, hi), (20, 40));
-        let (lo, hi, _, _) = propagate_manual_boxes(&mut f2, 40, c2, 20, 1, &mut next_id);
-        assert_eq!((lo, hi), (40, 59));
+        let corrected = egui::Rect::from_min_size(
+            egui::pos2(0.50, 0.60), egui::vec2(0.12, 0.05));
+        let mut next_id = 1000;
+        let changed = apply_correction_result(
+            &mut frames, &res, 30, 50, 40, corrected, 1000.0, 1000.0, &mut next_id);
+        assert_eq!(changed, 21);
+        // 锚帧=用户修正框原样 Manual；其余=重识别位置+手动大小
+        assert_eq!(frames[40][0].rect, corrected);
+        assert_eq!(frames[40][0].kind, BoxKind::Manual);
+        assert!((frames[30][0].rect.left() - 0.46).abs() < 1e-6);
+        assert!((frames[50][0].rect.left() - 0.50).abs() < 1e-6);
+        assert!((frames[30][0].rect.size() - corrected.size()).length() < 1e-6);
+        assert_eq!(frames[35][0].kind, BoxKind::FalsePositive);
+        // 范围外不动
+        assert_eq!(frames[29][0].rect.min, before[29]);
+        assert_eq!(frames[51][0].rect.min, before[51]);
     }
 
     // ---- 暂停预览已识别框 ----
