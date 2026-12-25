@@ -1954,13 +1954,15 @@ def main(argv=None):
         # 开始修正 = 开始识别，只限范围：锚帧修正框为模板/种子，
         # 向未来一遍、向过去反向一遍（锚帧都含），轨迹后处理同全量
         lo, hi, anchor = args.frame_start, args.frame_end, args.anchor_frame
+        # 锚帧可在 AB 区间外：从锚帧跟踪进来，只保留区间内结果
         results = []
-        fwd = _run_indices(rec, args, box, list(range(anchor, hi + 1)))
-        results.extend(fwd)
+        if anchor <= hi:
+            fwd = _run_indices(rec, args, box, list(range(anchor, hi + 1)))
+            results.extend(r for r in fwd if lo <= r["frame"] <= hi)
         if lo < anchor:
             rec.reset_state()
             bwd = _run_indices(rec, args, box, list(range(anchor, lo - 1, -1)))
-            results.extend(r for r in bwd if r["frame"] != anchor)
+            results.extend(r for r in bwd if lo <= r["frame"] <= hi and r["frame"] != anchor)
         results.sort(key=lambda r: r["frame"])
         for r in results:
             if r["frame"] == anchor:
