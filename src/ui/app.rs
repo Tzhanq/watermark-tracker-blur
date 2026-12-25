@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// 预览倍速下拉选项（默认 1.0 倍，下标 4）。
-/// 「逐帧预览」为最低档：每秒只推进 1 帧，逐帧看清每一帧的框。
+/// 「逐帧预览」为最低档：每秒推进 2 帧，逐帧看清每一帧的框。
 pub const SPEED_LABELS: [&str; 9] = [
     "逐帧预览", "0.25 倍", "0.5 倍", "0.75 倍", "1.0 倍", "1.25 倍", "1.5 倍", "2.0 倍", "3.0 倍",
 ];
@@ -33,7 +33,7 @@ pub const SPACE_DRAG_THRESHOLD: f32 = 4.0;
 
 pub fn speed_factor(idx: usize, fps: f64) -> f64 {
     match idx {
-        0 => 1.0 / fps.max(1.0), // 逐帧预览：每秒 1 帧
+        0 => 2.0 / fps.max(1.0), // 逐帧预览：每秒 2 帧
         1 => 0.25,
         2 => 0.5,
         3 => 0.75,
@@ -79,6 +79,7 @@ struct EditBox {
 struct Snapshot {
     frames: Vec<Vec<EditBox>>,
     delete_all_fp: bool,
+    fp_delete_applied: bool,
     removed_fp: Vec<(usize, EditBox)>,
     fp_deleted_frames: std::collections::HashSet<usize>,
 }
@@ -163,7 +164,8 @@ pub fn scaled_blur_params(
 ///
 /// `boxes_norm` 为归一化框 (x, y, w, h)，与导出时
 /// 「归一化 → 源像素」同一组框（当前帧全部框，含疑似误报——
-/// 导出也会模糊它们，预览如实呈现，删掉才不模糊）。
+/// 导出也会模糊它们，首帧调参显现时如实呈现，删掉才不模糊）。
+/// 其他情况预览传空框，返回原帧清晰画面，只看框、水印看得见。
 pub fn render_blur_preview(
     preview_w: u32,
     preview_h: u32,
@@ -200,12 +202,28 @@ pub fn render_blur_preview(
     frame
 }
 
-/// 预览纹理缓存键：显示帧、框位置、四个模糊参数任一变化都必须重渲染；
-/// 全等则复用纹理，静止画面不重复算模糊、不重复上传。
+/// 预览是否临时显现模糊：只有首帧调节模糊参数时实时显示模糊效果
+/// ——当前帧与实际显示帧都是首帧（第 0 帧）、且正在拖动/调整模糊
+/// 边距/强度/羽化/圆角滑杆时才显现，松手立即恢复清晰。其他帧
+/// 预览只看框、不加模糊，即使拖滑杆也不加。导出不走这里，导出后
+/// 每帧都有模糊。
+fn preview_blur_visible(
+    blur_slider_active: Option<usize>,
+    current_frame: usize,
+    displayed_frame: Option<usize>,
+) -> bool {
+    blur_slider_active.is_some() && current_frame == 0 && displayed_frame == Some(0)
+}
+
+/// 预览纹理缓存键：模糊显隐、显示帧、框位置、四个模糊参数任一变化
+/// 都必须重渲染；全等则复用纹理，静止画面不重复算模糊、不重复上传。
+/// 显隐必须进键：按下滑杆还没改值时参数不变，靠它切到模糊纹理；
+/// 松手时参数也不变，靠它切回清晰纹理，否则会停在模糊画面。
 /// 参数用 to_bits 精确比较——羽化滑杆拖动中每个新值都立即触发重渲染，
 /// 不做量化节流（量化会让小步拖动看起来没反应）。
 #[derive(Clone, PartialEq, Debug)]
 struct BlurPreviewKey {
+    blur_visible: bool,
     displayed_frame: Option<usize>,
     /// 预览帧 Arc 地址：换视频后帧号相同但画面不同，靠它区分
     frame_addr: usize,
@@ -222,6 +240,7 @@ struct BlurPreviewKey {
 
 #[allow(clippy::too_many_arguments)]
 fn blur_preview_key(
+    blur_visible: bool,
     displayed_frame: Option<usize>,
     frame_addr: usize,
     video_w: u32,
@@ -234,32 +253,40 @@ fn blur_preview_key(
     feather: f32,
     corner: f32,
 ) -> BlurPreviewKey {
+    // 清晰预览时纹理就是原帧：框位置与模糊参数都不影响它，键里
+    // 全部归零，平时拖框/播放不白白重上传整帧；切到模糊时靠
+    // blur_visible 换键重渲染。无框时同理。
+    let effective = blur_visible && !boxes.is_empty();
     BlurPreviewKey {
+        blur_visible,
         displayed_frame,
         frame_addr,
         video_w,
         video_h,
         preview_w,
         preview_h,
-        boxes: boxes
-            .iter()
-            .map(|b| {
-                (
-                    b.id,
-                    [
-                        b.rect.left().to_bits(),
-                        b.rect.top().to_bits(),
-                        b.rect.width().to_bits(),
-                        b.rect.height().to_bits(),
-                    ],
-                )
-            })
-            .collect(),
-        // 无框时参数不影响画面，键里归零，避免拖滑杆白白重上传整帧
-        padding_bits: if boxes.is_empty() { 0 } else { padding.to_bits() },
-        strength_bits: if boxes.is_empty() { 0 } else { strength.to_bits() },
-        feather_bits: if boxes.is_empty() { 0 } else { feather.to_bits() },
-        corner_bits: if boxes.is_empty() { 0 } else { corner.to_bits() },
+        boxes: if effective {
+            boxes
+                .iter()
+                .map(|b| {
+                    (
+                        b.id,
+                        [
+                            b.rect.left().to_bits(),
+                            b.rect.top().to_bits(),
+                            b.rect.width().to_bits(),
+                            b.rect.height().to_bits(),
+                        ],
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        padding_bits: if effective { padding.to_bits() } else { 0 },
+        strength_bits: if effective { strength.to_bits() } else { 0 },
+        feather_bits: if effective { feather.to_bits() } else { 0 },
+        corner_bits: if effective { corner.to_bits() } else { 0 },
     }
 }
 
@@ -397,6 +424,69 @@ fn restore_false_positives(
             frames[i].push(b);
             resolved.remove(&i);
         }
+    }
+}
+
+/// 「删除所有误报」两步状态机：勾选只武装、橙色误报不消失；
+/// 勾选后点「删除误报」按钮才真删；取消勾选恢复已删的橙色框
+/// （只勾选没点删除时取消则什么都不动）。红色未识别全程不动。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FpCheckboxAction {
+    /// 勾上：只武装，不删任何框
+    Arm,
+    /// 没删过就取消勾选：只解除武装
+    Disarm,
+    /// 删过后取消勾选：恢复橙色误报
+    Restore,
+    Noop,
+}
+
+fn fp_checkbox_action(checked: bool, applied: bool, on: bool) -> FpCheckboxAction {
+    match (checked, on) {
+        (false, true) => FpCheckboxAction::Arm,
+        (true, false) if applied => FpCheckboxAction::Restore,
+        (true, false) => FpCheckboxAction::Disarm,
+        _ => FpCheckboxAction::Noop,
+    }
+}
+
+/// 点「删除误报」按钮的结果：只有已勾选、还没删过、且确有橙色
+/// 误报时才真删；其余情况只给提示，不动任何框。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FpDeleteAction {
+    Delete,
+    NotChecked,
+    AlreadyDeleted,
+    NoFalsePositive,
+}
+
+fn fp_delete_action(checked: bool, applied: bool, fp_count: usize) -> FpDeleteAction {
+    if !checked {
+        FpDeleteAction::NotChecked
+    } else if applied {
+        FpDeleteAction::AlreadyDeleted
+    } else if fp_count == 0 {
+        FpDeleteAction::NoFalsePositive
+    } else {
+        FpDeleteAction::Delete
+    }
+}
+
+/// 「开始修正」按钮：有框即可点，不因还没手动改框而灰掉；
+/// 没改框时点击给提示先拖动框，改过才按范围+方向传播。
+fn propagate_button_enabled(has_box: bool) -> bool {
+    has_box
+}
+
+/// 点「开始修正」的结果：None 表示按范围+方向传播；
+/// Some(提示) 表示只提示、不动任何框。
+fn propagate_click_prompt(propagate_manual: bool, has_pending: bool) -> Option<&'static str> {
+    if !propagate_manual {
+        Some("请先勾选「手动改一帧重新框」，再拖动框修正本帧，然后点「开始修正」。")
+    } else if !has_pending {
+        Some("请先拖动框修正本帧位置，再点「开始修正」按范围和方向传播。")
+    } else {
+        None
     }
 }
 
@@ -630,7 +720,10 @@ pub struct App {
     frames: Vec<Vec<EditBox>>,
     next_id: u64,
     selected: Option<u64>,
+    /// 「删除所有误报」勾选态：勾上只武装，橙色误报不消失
     delete_all_fp: bool,
+    /// 已点「删除误报」按钮真删过橙色误报（取消勾选时恢复）
+    fp_delete_applied: bool,
     removed_fp: Vec<(usize, EditBox)>,
     /// 疑似框已被用户删除、且删后无框的帧：已处理，不转红色未识别
     fp_deleted_frames: std::collections::HashSet<usize>,
@@ -725,6 +818,7 @@ impl Default for App {
             next_id: 1,
             selected: None,
             delete_all_fp: false,
+            fp_delete_applied: false,
             removed_fp: Vec::new(),
             fp_deleted_frames: std::collections::HashSet::new(),
             undo_stack: Vec::new(),
@@ -788,6 +882,7 @@ impl App {
         Snapshot {
             frames: self.frames.clone(),
             delete_all_fp: self.delete_all_fp,
+            fp_delete_applied: self.fp_delete_applied,
             removed_fp: self.removed_fp.clone(),
             fp_deleted_frames: self.fp_deleted_frames.clone(),
         }
@@ -806,6 +901,7 @@ impl App {
     fn apply_snapshot(&mut self, snap: Snapshot) {
         self.frames = snap.frames;
         self.delete_all_fp = snap.delete_all_fp;
+        self.fp_delete_applied = snap.fp_delete_applied;
         self.removed_fp = snap.removed_fp;
         self.fp_deleted_frames = snap.fp_deleted_frames;
         self.selected = None;
@@ -839,24 +935,68 @@ impl App {
         self.status = "已删除选中框（Ctrl+Z 可撤销）。".to_string();
     }
 
+    /// 勾选/取消「删除所有误报」：勾上只武装、橙色误报不消失，
+    /// 等点「删除误报」按钮才真删；取消勾选时若已删过则恢复橙色
+    /// 误报，没删过则只解除武装。红色未识别全程不动。
     fn set_delete_all_fp(&mut self, on: bool) {
-        if on == self.delete_all_fp {
-            return;
+        match fp_checkbox_action(self.delete_all_fp, self.fp_delete_applied, on) {
+            FpCheckboxAction::Noop => {}
+            FpCheckboxAction::Arm => {
+                self.delete_all_fp = true;
+                self.status =
+                    "已勾选删除所有误报：橙色误报还在，点「删除误报」按钮后才删除（红色不动）。".to_string();
+            }
+            FpCheckboxAction::Disarm => {
+                self.delete_all_fp = false;
+                self.status = "已取消勾选，未删除任何误报。".to_string();
+            }
+            FpCheckboxAction::Restore => {
+                self.push_undo();
+                let removed = std::mem::take(&mut self.removed_fp);
+                restore_false_positives(&mut self.frames, &mut self.fp_deleted_frames, removed);
+                self.fp_delete_applied = false;
+                self.delete_all_fp = false;
+                self.selected = None;
+                self.status = "已恢复疑似误报框。".to_string();
+            }
         }
-        self.push_undo();
-        if on {
-            // 只联动橙色疑似框/异常条；红色未识别帧不受影响、不被删，
-            // 删后无框的疑似帧记为已处理，橙条消失且不转红
-            self.removed_fp =
-                remove_false_positives(&mut self.frames, &mut self.fp_deleted_frames);
-            self.status = "已删除所有疑似误报框（取消勾选可恢复，红色未识别不受影响）。".to_string();
-        } else {
-            let removed = std::mem::take(&mut self.removed_fp);
-            restore_false_positives(&mut self.frames, &mut self.fp_deleted_frames, removed);
-            self.status = "已恢复疑似误报框。".to_string();
+    }
+
+    /// 点「删除误报」按钮：已勾选才真删橙色疑似框（可信/手动框与
+    /// 红色未识别帧一律不动，删后无框的疑似帧记为已处理、橙条
+    /// 消失且不转红）；未勾选/已删过/没有误报时只给提示。
+    fn delete_false_positives_button(&mut self) {
+        let fp_count = self
+            .frames
+            .iter()
+            .flatten()
+            .filter(|b| b.kind == BoxKind::FalsePositive)
+            .count();
+        match fp_delete_action(self.delete_all_fp, self.fp_delete_applied, fp_count) {
+            FpDeleteAction::Delete => {
+                self.push_undo();
+                self.removed_fp =
+                    remove_false_positives(&mut self.frames, &mut self.fp_deleted_frames);
+                self.fp_delete_applied = true;
+                self.selected = None;
+                self.status =
+                    "已删除所有疑似误报框（取消勾选可恢复，红色未识别不受影响）。".to_string();
+            }
+            FpDeleteAction::NotChecked => {
+                self.status = "请先勾选「删除所有误报」，再点「删除误报」按钮。".to_string();
+            }
+            FpDeleteAction::AlreadyDeleted => {
+                self.status = "橙色误报已删除，取消勾选可恢复。".to_string();
+            }
+            FpDeleteAction::NoFalsePositive => {
+                self.status = "没有橙色疑似误报可删（红色未识别不动）。".to_string();
+            }
         }
-        self.delete_all_fp = on;
-        self.selected = None;
+    }
+
+    /// 是否有任意框（任意帧）：「开始修正」有框即可点。
+    fn has_any_box(&self) -> bool {
+        self.frames.iter().any(|boxes| !boxes.is_empty())
     }
 
     fn recognized(&self) -> bool {
@@ -1115,6 +1255,7 @@ impl App {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.delete_all_fp = false;
+        self.fp_delete_applied = false;
         self.removed_fp.clear();
         self.fp_deleted_frames.clear();
         self.selected = None;
@@ -1260,6 +1401,7 @@ impl App {
         self.frames.clear();
         self.selected = None;
         self.delete_all_fp = false;
+        self.fp_delete_applied = false;
         self.removed_fp.clear();
         self.fp_deleted_frames.clear();
         self.undo_stack.clear();
@@ -1485,6 +1627,7 @@ impl App {
         }
         self.frames = frames;
         self.delete_all_fp = false;
+        self.fp_delete_applied = false;
         self.removed_fp.clear();
         self.fp_deleted_frames.clear();
         self.selected = None;
@@ -1754,7 +1897,7 @@ pub fn run() -> Result<(), String> {
         }))
         .with_inner_size([DESIGN_W * 0.8, DESIGN_H * 0.8])
         .with_min_inner_size([1100.0, 620.0])
-        .with_title("视频水印跟踪区域模糊 v2");
+        .with_title(concat!("视频水印跟踪区域模糊 v", env!("CARGO_PKG_VERSION")));
     if let Ok(size) = std::env::var("WATERMARK_WINDOW_SIZE") {
         let nums: Vec<f32> = size.split('x').filter_map(|v| v.parse().ok()).collect();
         if nums.len() == 2 {
@@ -1770,7 +1913,7 @@ pub fn run() -> Result<(), String> {
         ..Default::default()
     };
     eframe::run_native(
-        "视频水印跟踪区域模糊 v2",
+        concat!("视频水印跟踪区域模糊 v", env!("CARGO_PKG_VERSION")),
         options,
         Box::new(|cc| {
             install_cjk_font(&cc.egui_ctx);
@@ -2093,7 +2236,7 @@ impl eframe::App for App {
                 let painter = ui.painter().clone();
 
                 // ---- 标题栏 ----
-                text(&painter, l, 16.0, 13.0, "视频水印跟踪区域模糊 v2", 19.0, pal.text);
+                text(&painter, l, 16.0, 13.0, concat!("视频水印跟踪区域模糊 v", env!("CARGO_PKG_VERSION")), 19.0, pal.text);
                 if !self.status.is_empty() {
                     let max_chars = 58;
                     let s: String = self.status.chars().take(max_chars).collect();
@@ -2301,8 +2444,9 @@ impl App {
             self.open_dropdown = if self.open_dropdown == Some(5) { None } else { Some(5) };
         }
 
-        // 四个模糊滑杆：值写入后 draw_center 同帧按新值重渲染真实模糊
-        // （draw_left 在 draw_center 之前执行），拖动中另画参数参考线。
+        // 四个模糊滑杆：只有首帧拖动/调整中 draw_center 同帧按新值
+        // 实时显现真实模糊+参考线（draw_left 在 draw_center 之前执行），
+        // 松手恢复清晰；其他帧拖滑杆也不加模糊、只看框。
         self.blur_slider_active = None;
         let mut v = self.padding;
         let (changed, active) = self.slider_row(ui, l, pal, 362.0, "模糊边距", &mut v, 0.0..=30.0, " px");
@@ -2335,6 +2479,12 @@ impl App {
         }
         if active {
             self.blur_slider_active = Some(3);
+        }
+        if self.blur_slider_active.is_some() {
+            // 保证松手后还有一帧重绘把临时模糊切回清晰：松手那帧若
+            // 恰好改了值（changed），本帧仍显现模糊，靠下一帧恢复，
+            // 不停留在模糊画面等下一次鼠标事件。
+            ui.ctx().request_repaint();
         }
 
         text(&painter, l, 36.0, 538.0, "封装", 14.0, pal.text);
@@ -2480,10 +2630,17 @@ impl App {
                         ctx.request_repaint();
                     }
                 }
-                // 真实模糊预览：与导出同一算法（blur_rects_styled），参数按
-                // 预览/源缩放比映射。帧/框/边距/强度/羽化/圆角任一变化
-                // （含滑杆拖动中的每个新值）同帧重渲染并上传；不变则复用纹理。
+                // 只有首帧调节模糊参数时实时显现真实模糊（与导出同一算法
+                // blur_rects_styled，参数按预览/源缩放比映射），松手恢复
+                // 清晰；其他帧预览只看框、不加模糊，即使拖滑杆也不加。
+                // 导出后每帧都有模糊。显隐/帧/框/四参数任一变化（含首帧
+                // 滑杆拖动中的每个新值）同帧重渲染；不变复用纹理。
                 if let (Some(info), Some(frame)) = (self.info.clone(), self.preview_rgb.clone()) {
+                    let blur_visible = preview_blur_visible(
+                        self.blur_slider_active,
+                        self.current_frame,
+                        self.displayed_frame,
+                    );
                     let boxes_now: Vec<EditBox> = visible_boxes(
                         self.current_boxes(),
                         self.phase == Phase::Recognizing,
@@ -2491,6 +2648,7 @@ impl App {
                         self.rec_partial_applied,
                     );
                     let key = blur_preview_key(
+                        blur_visible,
                         self.displayed_frame,
                         Arc::as_ptr(&frame) as usize,
                         info.width,
@@ -2504,10 +2662,15 @@ impl App {
                         self.corner,
                     );
                     if self.blur_tex_key.as_ref() != Some(&key) {
-                        let boxes_norm: Vec<(f32, f32, f32, f32)> = boxes_now
-                            .iter()
-                            .map(|b| (b.rect.left(), b.rect.top(), b.rect.width(), b.rect.height()))
-                            .collect();
+                        // 清晰时传空框渲染原帧；显现时传当前帧全部框
+                        let boxes_norm: Vec<(f32, f32, f32, f32)> = if blur_visible {
+                            boxes_now
+                                .iter()
+                                .map(|b| (b.rect.left(), b.rect.top(), b.rect.width(), b.rect.height()))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         let rendered = render_blur_preview(
                             frame.width,
                             frame.height,
@@ -2573,11 +2736,13 @@ impl App {
             self.rec_partial_applied,
         );
         let chars: Vec<char> = self.text.chars().collect();
-        // 模糊滑杆拖动中：画参数参考线。真实模糊已渲染进画面纹理，
-        // 但纯色背景上模糊本身看不见；参考线按源像素→屏幕像素的真实
-        // 比例（含缩放）标出模糊范围，羽化拖动时两条淡线随羽化值
-        // 张开/收拢，任何背景下都明显可见。松手即消失，不遮挡成片判断。
-        if let Some(active) = self.blur_slider_active {
+        // 首帧模糊滑杆拖动中：真实模糊临时渲染进画面纹理，并画参数
+        // 参考线（纯色背景上模糊本身看不见，参考线按源像素→屏幕像素
+        // 真实比例标出模糊范围，羽化拖动时两条淡线随羽化值张开/收拢）。
+        // 其他帧只看框：不加模糊、也不画参考线。松手即消失。
+        if let Some(active) = self.blur_slider_active.filter(|_| {
+            preview_blur_visible(self.blur_slider_active, self.current_frame, self.displayed_frame)
+        }) {
             let (vw, vh) = if self.demo {
                 (932.0, 644.0)
             } else if let Some(info) = &self.info {
@@ -2691,8 +2856,8 @@ impl App {
                             }
                         }
                     }
-                    // 模糊效果本体已渲染进画面纹理（见上方真实模糊预览），
-                    // 拖滑杆时的参考线在框循环之前统一绘制；此处不再叠
+                    // 模糊只在首帧拖滑杆时临时渲染进画面纹理（见上方），
+                    // 其他帧只看框、清晰看得见水印；此处不再叠
                     // 半透明示意层（旧示意层不含羽化/强度且比例不对）。
                 }
             }
@@ -3058,26 +3223,40 @@ impl App {
         painter.rect_filled(l.r(1530.0, 139.0, 1542.0, 151.0), 1.0, pal.orange);
         text(&painter, l, 1548.0, 136.0, "疑似误报", 14.0, pal.orange);
 
+        // 勾选只武装、橙色误报不消失；勾选后右侧按钮变「删除误报」，
+        // 点它才真删橙色误报，取消勾选恢复。未勾选时按钮是「删除选中框」。
         if self.checkbox(ui, l, "delete_all_fp", 1372.0, 164.0, "删除所有误报", self.delete_all_fp, pal.orange, pal) {
             let on = !self.delete_all_fp;
             self.set_delete_all_fp(on);
         }
-        // 删除选中框：左边缘与上面黄色「疑似误报」对齐（x=1530），框贴字
-        let del_enabled = self.selected.is_some();
+        // 删除按钮：左边缘与上面黄色「疑似误报」对齐（x=1530），框贴字
+        let fp_mode = self.delete_all_fp;
+        let del_enabled = fp_mode || self.selected.is_some();
         let del_rect = l.r(1530.0, 158.0, 1618.0, 190.0);
         let resp = ui.interact(del_rect, egui::Id::new("delete_selected"), egui::Sense::click());
         let fill = egui::Color32::from_rgb(70, 40, 40);
         painter.rect_filled(del_rect, l.v(6.0), fill);
-        painter.rect_stroke(del_rect, l.v(6.0), egui::Stroke::new(1.5_f32, pal.red), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            del_rect,
+            l.v(6.0),
+            egui::Stroke::new(1.5_f32, if fp_mode { pal.orange } else { pal.red }),
+            egui::StrokeKind::Inside,
+        );
         painter.text(
             del_rect.center(),
             egui::Align2::CENTER_CENTER,
-            "删除选中框",
+            if fp_mode { "删除误报" } else { "删除选中框" },
             l.f(14.0),
-            egui::Color32::from_rgb(255, 150, 150),
+            if fp_mode {
+                egui::Color32::from_rgb(255, 190, 120)
+            } else {
+                egui::Color32::from_rgb(255, 150, 150)
+            },
         );
         if del_enabled && resp.clicked() {
-            if let Some(id) = self.selected {
+            if fp_mode {
+                self.delete_false_positives_button();
+            } else if let Some(id) = self.selected {
                 self.delete_box(id);
             }
         }
@@ -3095,9 +3274,14 @@ impl App {
         if self.dropdown_enabled(ui, l, pal, 7, l.r(1532.0, 250.0, 1684.0, 286.0), prop_dirs[self.propagate_dir_idx.min(2)], self.propagate_manual) {
             self.open_dropdown = if self.open_dropdown == Some(7) { None } else { Some(7) };
         }
-        // 手动修正传播专用开始按钮：点它才对前后选定范围重新框选
-        if self.button(ui, l, "propagate_start", l.r(1372.0, 298.0, 1684.0, 338.0), "开始修正", pal.green, pal.green_text, 15.0, self.propagate_manual && self.pending_manual.is_some()) {
-            self.apply_manual_propagation();
+        // 手动修正传播专用开始按钮：有框即可点，不灰掉。手动改过框
+        // 后点它按选定范围+方向传播；还没改框时点击提示先拖动框。
+        let propagate_enabled = propagate_button_enabled(self.has_any_box());
+        if self.button(ui, l, "propagate_start", l.r(1372.0, 298.0, 1684.0, 338.0), "开始修正", pal.green, pal.green_text, 15.0, propagate_enabled) {
+            match propagate_click_prompt(self.propagate_manual, self.pending_manual.is_some()) {
+                Some(prompt) => self.status = prompt.to_string(),
+                None => self.apply_manual_propagation(),
+            }
         }
 
         // ---- 原异常内容下移 ----
@@ -3181,9 +3365,11 @@ mod tests {
         assert_eq!(speed_factor(SPEED_DEFAULT_IDX, 30.0), 1.0);
         assert_eq!(speed_factor(1, 30.0), 0.25);
         assert_eq!(speed_factor(8, 30.0), 3.0);
-        // 逐帧预览为最低档：每秒 1 帧，比 0.25 倍还慢
+        // 逐帧预览：每秒 2 帧（快一倍），仍比 0.25 倍慢
         assert!(speed_factor(0, 30.0) < speed_factor(1, 30.0));
-        assert!((speed_factor(0, 30.0) * 30.0 - 1.0).abs() < 1e-9);
+        assert!((speed_factor(0, 30.0) * 30.0 - 2.0).abs() < 1e-9);
+        assert!((speed_factor(0, 60.0) * 60.0 - 2.0).abs() < 1e-9);
+        assert!((speed_factor(0, 24.0) * 24.0 - 2.0).abs() < 1e-9);
         // 下标越界退回 1.0，不崩
         assert_eq!(speed_factor(99, 30.0), 1.0);
     }
@@ -3453,18 +3639,88 @@ mod tests {
             rect: egui::Rect::from_min_size(egui::pos2(0.25, 0.3), egui::vec2(0.5, 0.1)),
             kind: BoxKind::Watermark,
         }];
+        // 拖滑杆显现模糊时：羽化每个新值都换键 -> 同帧重渲染
         let key = |feather: f32| {
-            blur_preview_key(Some(3), 0x1234, 1440, 1080, 960, 720, &boxes, 8.0, 18.0, feather, 10.0)
+            blur_preview_key(true, Some(3), 0x1234, 1440, 1080, 960, 720, &boxes, 8.0, 18.0, feather, 10.0)
         };
-        // 羽化每个新值都换键 -> 同帧重渲染；同值复用纹理不重算
         assert_eq!(key(6.0), key(6.0));
         assert_ne!(key(6.0), key(6.5));
         assert_ne!(key(6.0), key(30.0));
         // 无框时拖滑杆不换键（画面不变，不白上传）
         let empty = |feather: f32| {
-            blur_preview_key(Some(3), 0x1234, 1440, 1080, 960, 720, &[], 8.0, 18.0, feather, 10.0)
+            blur_preview_key(true, Some(3), 0x1234, 1440, 1080, 960, 720, &[], 8.0, 18.0, feather, 10.0)
         };
         assert_eq!(empty(0.0), empty(30.0));
+    }
+
+    #[test]
+    fn preview_blur_only_first_frame_while_slider_active() {
+        // 只有首帧调节模糊参数时实时显现：四滑杆任一拖动中 + 当前与
+        // 显示都是首帧才显现；首帧没拖滑杆也清晰（看得见水印）
+        assert!(!preview_blur_visible(None, 0, Some(0)));
+        for slider in 0..4 {
+            assert!(preview_blur_visible(Some(slider), 0, Some(0)), "滑杆{slider}");
+        }
+        // 其他帧只看框：即使拖滑杆也不加模糊
+        for frame in [1usize, 2, 100] {
+            assert!(!preview_blur_visible(Some(0), frame, Some(frame)), "帧{frame}");
+            assert!(!preview_blur_visible(Some(2), frame, Some(frame)), "帧{frame}");
+        }
+        // 显示帧还没切到首帧（解码中显示邻帧）或已切走：不显现，
+        // 避免模糊落在非首帧画面上
+        assert!(!preview_blur_visible(Some(0), 0, Some(1)));
+        assert!(!preview_blur_visible(Some(0), 0, None));
+        assert!(!preview_blur_visible(Some(0), 5, Some(0)));
+        let boxes = vec![EditBox {
+            id: 1,
+            rect: egui::Rect::from_min_size(egui::pos2(0.25, 0.3), egui::vec2(0.5, 0.1)),
+            kind: BoxKind::Watermark,
+        }];
+        let key = |visible: bool, feather: f32| {
+            blur_preview_key(visible, Some(3), 0x1234, 1440, 1080, 960, 720, &boxes, 8.0, 18.0, feather, 10.0)
+        };
+        // 按下滑杆还没改值、松手值也不变：靠显隐换键切模糊/切回清晰
+        assert_ne!(key(false, 6.0), key(true, 6.0));
+        assert_ne!(key(true, 30.0), key(false, 30.0));
+        // 清晰时参数变化不换键（原帧纹理复用，不白上传）
+        assert_eq!(key(false, 0.0), key(false, 30.0));
+        // 清晰渲染（空框）逐字节等于原帧；显现渲染（带框）才模糊
+        let orig = stripes();
+        let clear = render_blur_preview(240, 120, &orig, 240, 120, &[], 8.0, 18.0, 6.0, 10.0);
+        assert_eq!(clear.data, orig);
+        let blurred =
+            render_blur_preview(240, 120, &orig, 240, 120, &[BOX_NORM], 8.0, 18.0, 6.0, 10.0);
+        assert_ne!(blurred.data, orig);
+    }
+
+    #[test]
+    fn fp_delete_two_step_checkbox_then_button() {
+        // 勾选只武装不删；没删过取消只解除武装；删过取消才恢复
+        assert_eq!(fp_checkbox_action(false, false, true), FpCheckboxAction::Arm);
+        assert_eq!(fp_checkbox_action(true, false, false), FpCheckboxAction::Disarm);
+        assert_eq!(fp_checkbox_action(true, true, false), FpCheckboxAction::Restore);
+        assert_eq!(fp_checkbox_action(false, false, false), FpCheckboxAction::Noop);
+        assert_eq!(fp_checkbox_action(true, false, true), FpCheckboxAction::Noop);
+        // 点按钮：已勾选+没删过+有橙色误报才真删，其余只提示
+        assert_eq!(fp_delete_action(true, false, 3), FpDeleteAction::Delete);
+        assert_eq!(fp_delete_action(false, false, 3), FpDeleteAction::NotChecked);
+        assert_eq!(fp_delete_action(true, true, 0), FpDeleteAction::AlreadyDeleted);
+        assert_eq!(fp_delete_action(true, false, 0), FpDeleteAction::NoFalsePositive);
+    }
+
+    #[test]
+    fn propagate_button_clickable_with_box_prompts_until_edited() {
+        // 有框即可点（不因还没改框灰掉），无框才不可点
+        assert!(propagate_button_enabled(true));
+        assert!(!propagate_button_enabled(false));
+        // 未改框点击：提示先拖动框，不传播
+        let prompt = propagate_click_prompt(true, false).expect("未改框应提示");
+        assert!(prompt.contains("先拖动框"), "{prompt}");
+        // 改过框点击：无提示，按范围+方向传播
+        assert_eq!(propagate_click_prompt(true, true), None);
+        // 没勾选手动修正：提示先勾选
+        let prompt = propagate_click_prompt(false, true).expect("未勾选应提示");
+        assert!(prompt.contains("勾选"), "{prompt}");
     }
 
     // ---- 暂停预览已识别框 ----
