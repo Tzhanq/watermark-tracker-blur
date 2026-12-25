@@ -28,6 +28,10 @@ When a fixed-text watermark moves at a steady speed or instantly jumps elsewhere
 3. Pick a recognition mode and click Start.
 4. Scrub through frames, fix anomalies, click Export.
 
+## Interface
+
+![Software interface](docs/UI草稿-v26.png)
+
 ## Features
 
 | Feature | How to use |
