@@ -326,6 +326,40 @@ pub fn first_frame_ocr(input: &Path, first_box: Rect) -> Result<(String, f32), S
 }
 
 
+/// 增量结果监视：recognize.py 每识别 10 帧把已识别帧原子写到 out
+/// 文件（tmp + os.replace），本监视器轮询该文件，帧数变多时把部分
+/// 结果交给 GUI 预览——识别中/暂停时都能拖进度条看已识别帧的框，
+/// 不必等全部识别完。文件未变（大小+修改时间相同）不重复解析；
+/// 解析失败（极少数竞态）等下一次轮询，不报错、不清空已有预览。
+pub struct PartialWatcher {
+    path: PathBuf,
+    last_sig: Option<(u64, Option<std::time::SystemTime>)>,
+    last_frames: usize,
+}
+
+impl PartialWatcher {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, last_sig: None, last_frames: 0 }
+    }
+
+    /// 有新的已识别帧时返回部分结果（frames 长度单调递增），否则 None。
+    pub fn poll(&mut self) -> Option<RecognitionResult> {
+        let meta = std::fs::metadata(&self.path).ok()?;
+        let sig = (meta.len(), meta.modified().ok());
+        if self.last_sig == Some(sig) {
+            return None;
+        }
+        let json = std::fs::read_to_string(&self.path).ok()?;
+        let result = parse_result(&json).ok()?;
+        self.last_sig = Some(sig);
+        if result.frames.len() <= self.last_frames {
+            return None;
+        }
+        self.last_frames = result.frames.len();
+        Some(result)
+    }
+}
+
 /// 兼容旧调用：默认混合技术、OCR 3 遍。
 pub fn recognize_video(
     input: &Path,
@@ -335,10 +369,12 @@ pub fn recognize_video(
     progress: &dyn Fn(usize, usize),
     cancel: &AtomicBool,
 ) -> Result<RecognitionResult, String> {
-    recognize_video_with_options(input, text, first_box, total_hint, "hybrid", 3, 1, None, progress, cancel)
+    recognize_video_with_options(input, text, first_box, total_hint, "hybrid", 3, 1, None, progress, &|_| {}, cancel)
 }
 
-/// 全视频逐帧识别。progress(done,total) 每帧回调；cancel 置位则杀子进程。
+/// 全视频逐帧识别。progress(done,total) 每帧回调；on_partial 在增量
+/// 结果落盘时回调已识别帧（供暂停/识别中预览）；cancel 置位则杀子进程。
+#[allow(clippy::too_many_arguments)]
 pub fn recognize_video_with_options(
     input: &Path,
     text: &str,
@@ -349,6 +385,7 @@ pub fn recognize_video_with_options(
     max_boxes: u32,
     pause_file: Option<&Path>,
     progress: &dyn Fn(usize, usize),
+    on_partial: &dyn Fn(RecognitionResult),
     cancel: &AtomicBool,
 ) -> Result<RecognitionResult, String> {
     let paths = find_recognizer()?;
@@ -410,11 +447,21 @@ pub fn recognize_video_with_options(
     }
     let mut done = 0usize;
     let mut cancelled = false;
+    // 增量结果轮询：识别中与暂停中都跑（暂停时子进程不出进度行，
+    // 靠 recv 超时节拍继续轮询，暂停前刚落盘的已识别帧也能进预览）
+    let mut partial_watcher = PartialWatcher::new(out_path.clone());
+    let mut last_partial_check = std::time::Instant::now() - Duration::from_millis(500);
     loop {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
             let _ = child.kill();
             break;
+        }
+        if last_partial_check.elapsed() >= Duration::from_millis(200) {
+            last_partial_check = std::time::Instant::now();
+            if let Some(partial) = partial_watcher.poll() {
+                on_partial(partial);
+            }
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => {
@@ -601,5 +648,42 @@ mod tests {
         assert!(r.frames[0][1].suspected);
         assert_eq!(r.frames[0][0].rect.x, 10.0);
         assert!(r.frames[1].is_empty());
+    }
+
+    #[test]
+    fn partial_watcher_streams_growing_results() {
+        // 模拟脚本每 10 帧增量落盘：帧数变多才回调，暂停期间文件不变不重复回调
+        let dir = std::env::temp_dir().join(format!("watermark-partial-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("result.json");
+        let write = |n: usize| {
+            let frames: Vec<String> = (0..n)
+                .map(|i| format!(
+                    "{{\"frame\":{i},\"status\":\"normal\",\"candidates\":[{{\"x\":{}.0,\"y\":50.0,\"w\":160.0,\"h\":40.0,\"score\":0.9,\"source\":\"t\",\"status\":\"normal\"}}]}}",
+                    100 + i
+                ))
+                .collect();
+            std::fs::write(
+                &path,
+                format!(
+                    "{{\"summary\":{{\"total\":{n}}},\"frames\":[{}]}}",
+                    frames.join(",")
+                ),
+            )
+            .unwrap();
+        };
+        let mut w = PartialWatcher::new(path.clone());
+        assert!(w.poll().is_none(), "文件不存在时无部分结果");
+        write(10);
+        let p = w.poll().expect("首批 10 帧应回调");
+        assert_eq!(p.frames.len(), 10);
+        assert_eq!(p.frames[5][0].rect.x, 105.0);
+        assert!(w.poll().is_none(), "暂停期间文件不变不重复回调");
+        write(10);
+        assert!(w.poll().is_none(), "帧数没变多不回调");
+        write(23);
+        let p = w.poll().expect("继续识别后新帧应回调");
+        assert_eq!(p.frames.len(), 23);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

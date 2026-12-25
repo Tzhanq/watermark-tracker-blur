@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 
 
 /// Windows 子进程隐藏窗口（CREATE_NO_WINDOW），不弹黑窗口。
-fn hide_window(cmd: &mut Command) {
+pub(crate) fn hide_window(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

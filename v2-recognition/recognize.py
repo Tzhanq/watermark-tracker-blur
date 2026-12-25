@@ -252,8 +252,8 @@ def ocr_crop_text(eng, frame_bgr, box):
         return "", 0.0
     crop = frame[y0:y1, x0:x1]
     # 放大到高约64px（小字可读），宽上限1024防爆
-    scale = 64.0 / max(1, crop.shape[0])
-    scale = float(min(max(scale, 1.0), 4.0, 1024.0 / max(1, crop.shape[1])))
+    scale = 96.0 / max(1, crop.shape[0])  # 小字放大到高约96px再读
+    scale = float(min(max(scale, 1.0), 6.0, 1536.0 / max(1, crop.shape[1])))
     if scale > 1.01:
         crop = cv2.resize(crop, (max(1, round(crop.shape[1] * scale)),
                                  max(1, round(crop.shape[0] * scale))),
@@ -351,7 +351,7 @@ def serve(models_dir):
 class Recognizer:
     def __init__(self, target_text, first_box, first_frame_bgr,
                  models=None, use_v5=True, ocr_variants=("original", "clahe", "inverted"),
-                 det_limit=256, template_scales=(0.85, 1.0, 1.18), log=safe_print,
+                 det_limit=960, template_scales=(0.75, 0.85, 1.0, 1.18, 1.35), log=safe_print,
                  technique="template", ocr_passes=0, spot_check_every=30, max_boxes=1):
         assert technique in ("hybrid", "template", "ocr"), technique
         assert ocr_passes in (0, 1, 2, 3, 4, 5), ocr_passes
@@ -381,6 +381,9 @@ class Recognizer:
         self._reliable_box = None
         self._spot_thread = None
         self._force_slow = False
+        self.last_candidates = []
+        self.last_cut = False
+        self._prev_small = None
         self.templates = self._build_templates(first_frame_bgr)
         if technique != "template":
             # 预加载+热身在初始化完成，不计入任何一帧（抽查首帧不再几十秒）
@@ -479,7 +482,97 @@ class Recognizer:
             flipped.append(dict(kind="gray", name=t["name"], img=cv2.flip(t["img"], 0),
                                 off_x=t["off_x"], off_y=h - t["off_y"] - t["img"].shape[0],
                                 char_idx=t["char_idx"], thresh=t["thresh"], flip=True))
-        return templates + flipped
+        return templates + flipped + self._glyph_templates(w, h, first_frame_bgr)
+
+    def _glyph_templates(self, w, h, first_frame_bgr=None):
+        """通用字形笔画模板：按用户输入文字渲染，保宽高比（旧版拉伸到框
+        尺寸把笔画压变形，真位置反而不是峰）。多宽度档覆盖用户框选松紧
+        差异；整串/单字/半字同源切片，半字可推整串。极性由首帧框内
+        正/负高通与字形的相关决定（白字正、黑字负），不写死文字。"""
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+        except Exception:
+            return []
+        font_paths = [
+            r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf",
+            r"C:\Windows\Fonts\simsun.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+        ]
+        path = next((p for p in font_paths if os.path.exists(p)), None)
+        if not path or not self.target or self.target == "?":
+            return []
+        def render(text):
+            try:
+                size = 200
+                font = ImageFont.truetype(path, size)
+                im = Image.new("L", (size * (len(text) + 1), size * 2), 0)
+                ImageDraw.Draw(im).text((2, 2), text, font=font, fill=255)
+                a = np.array(im).astype(np.float32)
+                ys, xs = np.where(a > 30)
+                if len(xs) == 0:
+                    return None
+                return a[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+            except Exception:
+                return None
+        glyph = render(self.target)
+        if glyph is None:
+            return []
+        def canvas(wfrac):
+            tw = max(6, int(round(w * wfrac)))
+            th = int(round(tw * glyph.shape[0] / glyph.shape[1]))
+            if th > h:
+                th = int(h); tw = int(round(th * glyph.shape[1] / glyph.shape[0]))
+            r = cv2.resize(glyph, (tw, th), interpolation=cv2.INTER_AREA)
+            c = np.zeros((int(h), int(w)), np.float32)
+            c[(int(h) - th) // 2:(int(h) - th) // 2 + th,
+              (int(w) - tw) // 2:(int(w) - tw) // 2 + tw] = r
+            return c
+        # 极性：首帧框内字形像素与背景像素亮度对比（白字正、黑字负）
+        kind = "strokepos"
+        if first_frame_bgr is not None:
+            gray = cv2.cvtColor(first_frame_bgr, cv2.COLOR_BGR2GRAY)
+            x, y = int(self.fx), int(self.fy)
+            crop = gray[y:y + int(h), x:x + int(w)]
+            if crop.shape == (int(h), int(w)):
+                g = canvas(0.84)
+                fg = crop[g > 128]; bg = crop[g < 10]
+                if len(fg) and len(bg) and fg.mean() < bg.mean():
+                    kind = "strokeneg"
+        out = []
+        for wfrac in (0.80, 0.88, 0.96):
+            c = canvas(wfrac)
+            tpl = cv2.GaussianBlur(c, (0, 0), 1).astype(np.uint8)
+            out.append(dict(kind=kind, name="whole", img=tpl, off_x=0.0,
+                            off_y=0.0, char_idx=-1, thresh=0.28))
+            gf = c.astype(np.float32)
+            edge = np.clip(cv2.magnitude(cv2.Sobel(gf, cv2.CV_32F, 1, 0, 3),
+                                         cv2.Sobel(gf, cv2.CV_32F, 0, 1, 3)),
+                           0, 255).astype(np.uint8)
+            out.append(dict(kind="grad", name="whole", img=edge, off_x=0.0,
+                            off_y=0.0, char_idx=-1, thresh=0.30))
+        # 单字/半字：从中间档整串画布按字格切片，保证与整串对齐
+        mid = cv2.GaussianBlur(canvas(0.84), (0, 0), 1).astype(np.uint8)
+        cw = w / self.n
+        for i in range(self.n):
+            cx = int(round(i * cw)); cw_i = int(round((i + 1) * cw)) - cx
+            cell = mid[:, cx:cx + cw_i]
+            if cell.std() < 3:
+                continue
+            out.append(dict(kind=kind, name="char", img=cell, off_x=cx,
+                            off_y=0.0, char_idx=i, thresh=0.32))
+            hw = cell.shape[1] // 2
+            if hw >= 5:
+                out.append(dict(kind=kind, name="sub-left", img=cell[:, :hw],
+                                off_x=cx, off_y=0.0, char_idx=i, thresh=0.36))
+                out.append(dict(kind=kind, name="sub-right", img=cell[:, hw:],
+                                off_x=cx + hw, off_y=0.0, char_idx=i, thresh=0.36))
+        # 双极性：首帧背景会带偏极性判断，白字/黑字都跑，分数取高者
+        out += [dict(t, kind=("strokeneg" if t["kind"] == "strokepos" else "strokepos"))
+                for t in out if t["kind"].startswith("stroke")]
+        return out
 
     # ---------- OCR 层 ----------
     def _ocr_candidates(self, frame_or_variants, passes=None, region=None):
@@ -494,9 +587,12 @@ class Recognizer:
             x2 = min(W, int(region[0] + region[2])); y2 = min(H, int(region[1] + region[3]))
             if x2 > x1 and y2 > y1:
                 base = base[y1:y2, x1:x2]; ox, oy = x1, y1
-        ds = min(1.0, 384.0 / max(base.shape[:2]))
-        if ds < 1.0:
-            base = cv2.resize(base, None, fx=ds, fy=ds, interpolation=cv2.INTER_AREA)
+        # 小字放大检测：框高<32不降采样（全图长边1440），区域图放大2倍
+        cap = 1440.0 if self.fh < 32 else 960.0
+        ds = min(2.0 if region is not None and self.fh < 32 else 1.0, cap / max(base.shape[:2]))
+        if ds != 1.0:
+            base = cv2.resize(base, None, fx=ds, fy=ds,
+                              interpolation=cv2.INTER_AREA if ds < 1.0 else cv2.INTER_CUBIC)
         inv = 1.0 / ds
         variant_cache = {"original": base}
         def get_variant(name):
@@ -560,18 +656,26 @@ class Recognizer:
         key = id(frame_bgr)
         hit = self._cache.get("prep")
         if hit and hit[0] == key:
-            return hit[1], hit[2], hit[3]
-        ds = 0.5 if frame_bgr.shape[1] > 900 else 1.0
+            return hit[1:]
+        # 小字水印（框高<48）不降采样，半分辨率会把笔画压没；大框才降采样提速
+        ds = 0.5 if frame_bgr.shape[1] > 900 and self.fh >= 64 else 1.0  # 字形笔画降采样就压没，全分辨率匹配
         small = cv2.resize(frame_bgr, None, fx=ds, fy=ds,
                            interpolation=cv2.INTER_AREA) if ds < 1.0 else frame_bgr
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         blur = cv2.GaussianBlur(gray, (0, 0), 3)
         hp = cv2.addWeighted(gray, 2.0, blur, -1.0, 128)
-        self._cache["prep"] = (key, ds, gray, hp)
-        return ds, gray, hp
+        gf = gray.astype(np.float32)
+        grad = cv2.magnitude(cv2.Sobel(gf, cv2.CV_32F, 1, 0, 3),
+                             cv2.Sobel(gf, cv2.CV_32F, 0, 1, 3))
+        grad = np.clip(grad, 0, 255).astype(np.uint8)
+        d = gray.astype(np.float32) - cv2.GaussianBlur(gray, (0, 0), 2).astype(np.float32)
+        strokepos = np.clip(d, 0, 255).astype(np.uint8)
+        strokeneg = np.clip(-d, 0, 255).astype(np.uint8)
+        self._cache["prep"] = (key, ds, gray, hp, grad, strokepos, strokeneg)
+        return ds, gray, hp, grad, strokepos, strokeneg
 
     def _template_candidates(self, frame_bgr, names=None, kinds=None, scales=None, region=None, max_peaks=3):
-        ds, gray, hp = self._prep_small(frame_bgr)
+        ds, gray, hp, grad, strokepos, strokeneg = self._prep_small(frame_bgr)
         ox = oy = 0
         if region is not None:
             H, W = gray.shape[:2]
@@ -579,9 +683,9 @@ class Recognizer:
             rx2 = min(W, int((region[0] + region[2]) * ds)); ry2 = min(H, int((region[1] + region[3]) * ds))
             if rx2 <= rx1 or ry2 <= ry1:
                 return []
-            gray = gray[ry1:ry2, rx1:rx2]; hp = hp[ry1:ry2, rx1:rx2]
+            gray = gray[ry1:ry2, rx1:rx2]; hp = hp[ry1:ry2, rx1:rx2]; grad = grad[ry1:ry2, rx1:rx2]; strokepos = strokepos[ry1:ry2, rx1:rx2]; strokeneg = strokeneg[ry1:ry2, rx1:rx2]
             ox, oy = rx1 / ds, ry1 / ds
-        imgs = {"gray": gray, "highpass": hp}
+        imgs = {"gray": gray, "highpass": hp, "grad": grad, "strokepos": strokepos, "strokeneg": strokeneg}
         cands = []
         for t in self.templates:
             if names is not None and not any(t["name"] == n or t["name"].startswith(n) for n in names):
@@ -614,14 +718,14 @@ class Recognizer:
                     full_y = oy + py - t["off_y"] * scale
                     score = float(peak)
                     if t["name"].startswith("sub"):
-                        score *= 0.80  # 子块证据弱：防子块误锁污染上一帧位置
+                        score *= 0.65 if "stroke" in t["kind"] else 0.80
                     elif t["name"] == "char":
-                        score *= 0.95
+                        score *= 0.80 if "stroke" in t["kind"] else 0.95
                     cands.append(Candidate(
                         full_x, full_y, self.fw * scale, self.fh * scale,
                         round(score, 4), f"template-{t['name']}/{t['kind']}",
                         "normal" if score >= 0.72 else "suspected",
-                        self.target[t["char_idx"]] if t["char_idx"] >= 0 else self.target,
+                        self.target[t["char_idx"]] if 0 <= t["char_idx"] < len(self.target) else self.target,
                         f"corr={peak:.3f} scale={scale}"))
                     r = max(4, tw // 2)
                     cv2.rectangle(work, (loc[0] - r, loc[1] - r),
@@ -644,7 +748,7 @@ class Recognizer:
     @staticmethod
     def merge(cands, max_candidates=20):
         """同位置合并（IoU>0.45 或中心距<0.4*框宽），不同位置全保留。"""
-        cands = sorted(cands, key=lambda c: -c.score)
+        cands = sorted(cands, key=lambda c: -(c.score + (0.5 if "stroke" in c.source else 0)))
         kept = []
         for c in cands:
             hit = None
@@ -722,39 +826,83 @@ class Recognizer:
                          "normal" if peak >= 0.60 else "suspected",
                          self.target, f"roi corr={peak:.3f}")
 
+    @staticmethod
+    def _has_stroke(c):
+        return any("stroke" in src for src in (c.sources or [c.source]))
+
+    def _rerank_stroke(self, kept):
+        """有字形笔画证据的位置优先；纯灰度假高分（背景图案）降权。
+        无文字（纯模板空填）时无字形模板，不干预。"""
+        if not kept or not any(t["kind"].startswith("stroke") for t in self.templates):
+            return kept
+        if not any(self._has_stroke(c) for c in kept):
+            return kept
+        for c in kept:
+            if self._has_stroke(c):
+                srcs = c.sources or [c.source]
+                bonus = 0.45 if any(src.startswith("template-whole") and "stroke" in src for src in srcs) \
+                    else 0.25 if any(src.startswith("template-char") and "stroke" in src for src in srcs) \
+                    else 0.10
+                c.score = round(min(0.90, c.score + bonus), 4)
+            elif c.source.startswith("template-"):
+                c.score = round(max(0.05, c.score - 0.45), 4)
+            c.status = "normal" if c.score >= 0.62 else "suspected"
+        kept.sort(key=lambda c: -c.score)
+        return kept
+
     def _slow_path(self, frame_bgr, with_ocr=True):
         """逐级：ROI→全图整串/逐字灰度→高通→偏旁半块→象限→多尺度→OCR。
         任一级有可信候选即停，不再每帧跑完全部层（旧版慢的根源）。"""
-        # 1) 上一帧附近 ROI（跳变/遮挡时整串弱，逐字/偏旁在小区域便宜）
+        # 1) 字形笔画整串/单字/半字全图（背景假高分抑制：灰度模板会被
+        # 首帧背景图案带偏，笔画只认字形）。强命中直接返回，不跑灰度层。
+        # 整串优先：单字/半字假峰多，只在整串弱（遮挡）时才启用
+        stroke = self._template_candidates(
+            frame_bgr, names=("whole",),
+            kinds=("strokepos", "strokeneg"), scales=(1.0,), max_peaks=3)
+        if stroke and max(c.score for c in stroke) >= 0.34:
+            kept = self._rerank_stroke(self.merge(list(stroke)))
+            if kept and kept[0].score >= 0.75:
+                return kept
+        else:
+            stroke = stroke + self._template_candidates(
+                frame_bgr, names=("char", "sub-left", "sub-right"),
+                kinds=("strokepos", "strokeneg"), scales=(1.0,), max_peaks=3)
+            if stroke:
+                kept = self._rerank_stroke(self.merge(list(stroke)))
+                if kept and kept[0].score >= 0.75:
+                    return kept
+        # 2) 上一帧附近 ROI 灰度 + 全图灰度整串/逐字，合并互证
+        roi = []
         if self.prev_box:
             px, py, pw, ph = self.prev_box
             vx, vy = self.velocity
             region = (px + vx - pw * 0.9, py + vy - ph * 1.8, pw * 2.8, ph * 4.6)
             roi = self._template_candidates(frame_bgr, names=("whole", "char", "sub-"),
                                             kinds=("gray",), scales=(1.0,), region=region)
-            kept = self.merge(roi)
-            if kept and kept[0].score >= 0.78:
-                return kept
-        else:
-            roi = []
-        # 2) 全图整串+逐字（灰度，降采样缓存）
-        cands = roi + self._template_candidates(frame_bgr, names=("whole", "char"),
-                                                kinds=("gray",), scales=(1.0,))
-        kept = self.merge(cands)
-        if kept and kept[0].score >= 0.72:
+        cands = roi + stroke + self._template_candidates(
+            frame_bgr, names=("whole", "char"), kinds=("gray",), scales=(1.0,))
+        kept = self._rerank_stroke(self.merge(cands))
+        if kept and kept[0].score >= 0.72 and self._has_stroke(kept[0]) \
+                and not getattr(self, '_need_anchor', False):
             return kept
         # 3) 高通整串+逐字（低对比/白字白底）
         cands += self._template_candidates(frame_bgr, names=("whole", "char"),
                                            kinds=("highpass",), scales=(1.0,))
         kept = self.merge(cands)
-        if kept and kept[0].score >= 0.72:
+        if kept and kept[0].score >= 0.72 and not getattr(self, '_need_anchor', False):
+            return kept
+        # 3.5) 字形笔画（整串/单字/半字）：背景图案带偏灰度模板时靠笔画互证
+        cands += self._template_candidates(frame_bgr, names=("whole",),
+                                           kinds=("grad",), scales=(1.0,))
+        kept = self.merge(cands)
+        if kept and kept[0].score >= 0.72 and not getattr(self, '_need_anchor', False):
             return kept
         # 4) 偏旁半块（左/右/上/下）全图，象限只在仍无候选时
         cands += self._template_candidates(
             frame_bgr, names=("sub-left", "sub-right", "sub-top", "sub-bottom"),
             kinds=("gray",), scales=(1.0,), max_peaks=2)
         kept = self.merge(cands)
-        if kept and kept[0].score >= 0.68:
+        if kept and kept[0].score >= 0.68 and not getattr(self, '_need_anchor', False):
             return kept
         cands += self._template_candidates(frame_bgr, names=("sub-tl", "sub-tr", "sub-bl", "sub-br"),
                                            kinds=("gray", "highpass"),
@@ -765,10 +913,10 @@ class Recognizer:
                 frame_bgr, names=("whole", "char"),
                 scales=tuple(x for x in self.template_scales if x != 1.0))
             kept = self.merge(cands)
-        if with_ocr and self.technique != "template" and (not kept or kept[0].score < 0.62):
+        if with_ocr and self.technique != "template" and (not kept or kept[0].score < 0.62 or getattr(self, '_need_anchor', False)):  # 切镜/关键帧强制OCR锚点，防模板假高分误锁
             cands += self._ocr_candidates(frame_bgr)
             kept = self.merge(cands)
-        return kept
+        return self._rerank_stroke(kept)
 
     def _finish(self, kept, frame_shape=None):
         # 框大小以用户框选为准全局锁定：只算位置，不改大小
@@ -798,8 +946,10 @@ class Recognizer:
                     c.score = round(min(0.97, c.score + 0.08), 4)
                 elif d < 1.2 * pw:
                     c.score = round(min(0.97, c.score + 0.04), 4)
-                elif d > 4 * pw and c.score < 0.88:
-                    c.score = round(max(0.05, c.score - 0.07), 4)
+                elif d > 4 * pw and c.score < 0.95:
+                    c.score = round(max(0.05, c.score - 0.25), 4)
+                elif d > 2 * pw and c.score < 0.95:
+                    c.score = round(max(0.05, c.score - 0.12), 4)
                 elif d > 2 * pw and "sub-" in c.source:
                     c.score = round(max(0.05, c.score - 0.10), 4)
             kept.sort(key=lambda c: -c.score)
@@ -828,6 +978,7 @@ class Recognizer:
                 if accept:
                     self.prev_box = (top.x, top.y, top.w, top.h)
                     self._reliable_box = self.prev_box
+        self.last_candidates = list(kept)  # 截断前候选供轨迹锚点
         # 每帧最多框数：正常一框；多框只保留分数够像的额外位置
         if len(kept) > 1:
             kept = [kept[0]] + [c for c in kept[1:] if c.score >= 0.55]
@@ -842,11 +993,36 @@ class Recognizer:
             status = "suspected"
         return status, kept
 
+    def _stroke_support(self, frame_bgr, box):
+        """框位置附近字形笔画最高分（整串/单字/半字，半字遮挡也能过）。"""
+        if not any(t["kind"].startswith("stroke") for t in self.templates):
+            return 1.0
+        x, y, w, h = box
+        region = (x - w * 0.35, y - h * 0.8, w * 1.7, h * 2.6)
+        cands = self._template_candidates(
+            frame_bgr, names=("whole", "char", "sub-left", "sub-right"),
+            kinds=("strokepos", "strokeneg"), scales=(1.0,), region=region,
+            max_peaks=2)
+        near = [c.score for c in cands
+                if abs(c.x - x) < 10 and abs(c.y - y) < 8]
+        return max(near) if near else 0.0
+
     def recognize_frame(self, frame_bgr):
         t0 = time.time()
         self._cache = {}
         self.frame_index += 1
-        if self.technique == "ocr":
+        small = cv2.resize(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY), (160, 120))
+        self.last_cut = bool(self._prev_small is not None and
+                             np.mean(cv2.absdiff(small, self._prev_small)) > 25)
+        self._prev_small = small
+        self._need_anchor = bool(self.last_cut or self.frame_index % 15 == 0)
+        if self.frame_index == 0:
+            c = Candidate(self.fx, self.fy, self.fw, self.fh, 1.0,
+                          "first-box", "normal", self.target, "首帧用户框选")
+            c.sources = [c.source]
+            status, kept = self._finish([c])
+            self.last_path = "first"
+        elif self.technique == "ocr":
             self.path_counts["ocr"] += 1
             self.last_path = "ocr"
             # 纯OCR提速：上一帧附近区域检测（水印连续移动），找不到再全图
@@ -860,6 +1036,9 @@ class Recognizer:
             status, kept = self._finish(kept)
         else:
             fast = self._fast_path(frame_bgr)
+            if fast is not None and fast.score >= 0.80 and \
+                    self._stroke_support(frame_bgr, (fast.x, fast.y, fast.w, fast.h)) < 0.38:
+                fast = None  # 灰度假高分且无字形证据：走慢路径全图找字形
             spot = (self.technique == "hybrid" and self.spot_check_every
                     and self.frame_index > 0
                     and self.frame_index % self.spot_check_every == 0)
@@ -905,6 +1084,8 @@ class Recognizer:
                     kept = self.merge([fast] + kept)
                 status, kept = self._finish(kept)
         self.last_ms = (time.time() - t0) * 1000
+        if not self.last_candidates:
+            self.last_candidates = kept
         return status, kept
 
     def first_frame_ocr(self, frame_bgr):
@@ -951,6 +1132,159 @@ def iter_frames(input_path, max_frames=0, stride=1):
     cap.release()
 
 
+def refine_trajectory(results, all_cands, cuts, box, target, max_boxes):
+    """段轨迹约束（通用）：水印匀速移动、跳变后新段重新锚定。
+    OCR强锚点拟合匀速直线，拿不准帧用预测位；识别位与预测位冲突时
+    双框（预测位+识别位）即使最多框数=1，重叠则合并。轨迹只在
+    识别拿不准/冲突时介入，强识别且与轨迹一致时不动。"""
+    if not results:
+        return results
+    fw, fh = float(box[2]), float(box[3])
+    # 分段（切镜处断开）
+    segs, start = [], 0
+    for i in range(1, len(results)):
+        if i < len(cuts) and cuts[i]:
+            segs.append((start, i)); start = i
+    segs.append((start, len(results)))
+    # 无切镜的瞬间跳变：OCR锚点位置突跳处也分段
+    split_segs = []
+    for s0, s1 in segs:
+        pts = []
+        for i in range(s0, s1):
+            for c in all_cands[i] if i < len(all_cands) else []:
+                if (c.source.startswith("ocr-") and c.score >= 0.65) or \
+                        ("stroke" in c.source and
+                         ((c.source.startswith("template-whole") and c.score >= 0.34) or
+                          (c.source.startswith("template-char") and c.score >= 0.50))):
+                    pts.append((i, c.x, c.y)); break
+        bounds = [s0]
+        for j, ((t1, x1, y1), (t2, x2, y2)) in enumerate(zip(pts, pts[1:])):
+            if ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5 > 1.5 * fw and t2 - t1 <= 10:
+                # 跳变须持续：后续锚点在新位置附近成串，假锚点不切段
+                nxt = pts[j + 1:j + 5]
+                sustained = sum(1 for (t3, x3, y3) in nxt
+                                if abs(x3 - x2) < 1.5 * fw + 35 * (t3 - t2)
+                                and abs(y3 - y2) < 1.5 * fw + 35 * (t3 - t2))
+                if sustained >= 3:
+                    bounds.append(max(s0 + 1, t2 - 2))
+        bounds.append(s1)
+        # 短段（<6帧）多为假锚点切出的，不分段，靠RANSAC多数轨迹纠正
+        merged = [bounds[0]]
+        for b in bounds[1:-1]:
+            if b - merged[-1] >= 6 and s1 - b >= 6:
+                merged.append(b)
+        merged.append(s1)
+        split_segs += [(merged[i], merged[i + 1]) for i in range(len(merged) - 1)
+                       if merged[i + 1] > merged[i]]
+    segs = split_segs
+    prev_vel = None; prev_end = None
+    for s0, s1 in segs:
+        anchors = []
+        for i in range(s0, s1):
+            got = 0
+            for c in all_cands[i] if i < len(all_cands) else []:
+                srcs = c.sources or [c.source]
+                if ((c.source.startswith("ocr-") or any(src.startswith("ocr-") for src in srcs)) and c.score >= 0.65) or \
+                        any("stroke" in src and
+                            ((src.startswith("template-whole") and c.score >= 0.34) or
+                             (src.startswith("template-char") and c.score >= 0.50))
+                            for src in srcs):
+                    raw = c.score
+                    if "corr=" in (c.detail or ""):
+                        try:
+                            raw = float(c.detail.split("corr=")[1].split()[0])
+                        except Exception:
+                            pass
+                    anchors.append((i, c.x + (c.w - fw) / 2, c.y + (c.h - fh) / 2, raw))
+                    got += 1
+                    if got >= 4:
+                        break
+        if s0 == 0:
+            anchors.insert(0, (0, float(box[0]), float(box[1]), 1.0))
+        safe_print('[轨迹] 段%d-%d 锚点%s' % (s0, s1, [(a[0], round(a[1]), round(a[2])) for a in anchors]), flush=True)
+        vel = None; base = None; inliers = []
+        if len(anchors) >= 2:
+            best = None
+            for a in anchors:
+                for b in anchors:
+                    if b[0] <= a[0]:
+                        continue
+                    vx = (b[1] - a[1]) / (b[0] - a[0]); vy = (b[2] - a[2]) / (b[0] - a[0])
+                    if abs(vx) > 35 or abs(vy) > 35:
+                        continue
+                    if s0 == 0 and (abs(a[1] + vx * (0 - a[0]) - box[0]) > 25
+                                    or abs(a[2] + vy * (0 - a[0]) - box[1]) > 25):
+                        continue  # 首段轨迹必须过用户首帧框
+                    inl_all = [p for p in anchors
+                               if abs(p[1] - (a[1] + vx * (p[0] - a[0]))) < 20
+                               and abs(p[2] - (a[2] + vy * (p[0] - a[0]))) < 20]
+                    # 每帧多假设只计一次（取离线最近者）
+                    by_frame = {}
+                    for p in inl_all:
+                        err = abs(p[1] - (a[1] + vx * (p[0] - a[0]))) + abs(p[2] - (a[2] + vy * (p[0] - a[0])))
+                        if p[0] not in by_frame or err < by_frame[p[0]][0]:
+                            by_frame[p[0]] = (err, p)
+                    inl = [by_frame[t][1] for t in sorted(by_frame)]
+                    # 跨段连续性：与上一段末位置接近的轨迹优先（防假轨迹打平）
+                    cont = 0.0
+                    if prev_end is not None:
+                        pt, px_, py_ = prev_end
+                        ex = a[1] + vx * (pt - a[0]); ey = a[2] + vy * (pt - a[0])
+                        cont = max(0.0, 2.0 - ((ex - px_) ** 2 + (ey - py_) ** 2) ** 0.5 / max(fw, 1.0))
+                    key = (len(inl) + cont + sum(p[3] for p in inl), sum(p[3] for p in inl))
+                    if best is None or key > best[0]:
+                        best = (key, inl)
+            if best and len(best[1]) >= 2 and best[1][-1][0] > best[1][0][0]:
+                inliers = best[1]
+                ts = np.array([p[0] for p in inliers], float)
+                xs = np.array([p[1] for p in inliers], float)
+                ys = np.array([p[2] for p in inliers], float)
+                vx, x0 = np.polyfit(ts, xs, 1); vy, y0 = np.polyfit(ts, ys, 1)
+                vel = (float(vx), float(vy)); base = (float(x0), float(y0))
+        if vel is None and len(anchors) == 1 and prev_vel is not None:
+            a = anchors[0]; vel = prev_vel
+            base = (a[1] - vel[0] * a[0], a[2] - vel[1] * a[0]); inliers = anchors
+        if vel is None and len(anchors) == 1 and s1 - s0 == 1:
+            a = anchors[0]
+            pred = Candidate(float(a[1]), float(a[2]), fw, fh, 0.8,
+                             "ocr-anchor", "suspected", target, "单帧段OCR锚点")
+            pred.sources = [pred.source]
+            cur = results[s0]["candidates"]
+            if cur and ((cur[0].x - a[1]) ** 2 + (cur[0].y - a[2]) ** 2) ** 0.5 > 0.4 * fw:
+                results[s0]["candidates"] = [pred, cur[0]]
+            else:
+                results[s0]["candidates"] = [pred]
+            results[s0]["status"] = "suspected"
+            continue
+        if vel is None:
+            continue
+        if len(inliers) >= 3 and inliers[-1][0] - inliers[0][0] >= 5:
+            prev_vel = vel
+        prev_end = (s1 - 1, base[0] + vel[0] * (s1 - 1), base[1] + vel[1] * (s1 - 1))
+        for i in range(s0, s1):
+            px = base[0] + vel[0] * i; py = base[1] + vel[1] * i
+            pred = Candidate(float(px), float(py), fw, fh, 0.66,
+                             "trajectory-predicted", "suspected", target,
+                             "匀速轨迹预测位（锚点拟合）")
+            pred.sources = [pred.source]
+            cur = results[i]["candidates"]
+            if not cur:
+                results[i]["candidates"] = [pred]; results[i]["status"] = "suspected"
+                continue
+            top = cur[0]
+            d = ((top.x - px) ** 2 + (top.y - py) ** 2) ** 0.5
+            if d <= 0.3 * fw and abs(top.y - py) <= 0.5 * fh:
+                continue  # 一致/重叠合并，不动
+            if top.score >= 0.62 and i - s0 < 3:
+                # 跳段不确定期双框：预测位+识别位，确认后恢复单框
+                results[i]["candidates"] = [pred, top]
+                results[i]["status"] = "suspected"
+            else:
+                results[i]["candidates"] = [pred]
+                results[i]["status"] = "suspected"
+    return results
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="v2 水印识别原型")
     ap.add_argument("--input", required=True, help="视频 / 图片目录 / 图片")
@@ -961,7 +1295,7 @@ def main(argv=None):
     ap.add_argument("--models-dir", default=os.path.join(HERE, "models"))
     ap.add_argument("--no-v5", action="store_true", help="不用 PP-OCRv5_server 复核层")
     ap.add_argument("--ocr-variants", default="original,clahe,inverted")
-    ap.add_argument("--det-limit", type=int, default=256)
+    ap.add_argument("--det-limit", type=int, default=960)
     ap.add_argument("--max-frames", type=int, default=0)
     ap.add_argument("--stride", type=int, default=1)
     ap.add_argument("--first-frame-ocr", action="store_true", help="只识别首帧框内文字")
@@ -1006,10 +1340,13 @@ def main(argv=None):
                      det_limit=args.det_limit,
                      technique=args.technique, ocr_passes=args.ocr_passes,
                      spot_check_every=args.spot_check_every, max_boxes=args.max_boxes)
-    if not args.text:
+    if not args.text and args.technique != "template":
         raise SystemExit("需要 --text 目标水印文字（或先用 --first-frame-ocr 识别）")
+    # 纯模板不填文字也能开始：靠框选像素模板跟踪，字形模板自动跳过
 
     results = []
+    all_cands = []
+    cuts = []
     t0 = time.time()
     for idx, frame, fps in iter_frames(args.input, args.max_frames, args.stride):
         while args.pause_file and os.path.exists(args.pause_file):
@@ -1024,6 +1361,8 @@ def main(argv=None):
                           "prev-predicted", "suspected", rec.target, "本帧异常，请检查")
             c.sources = [c.source]
             status, cands = "suspected", [c]
+        all_cands.append(list(rec.last_candidates))
+        cuts.append(bool(rec.last_cut))
         results.append({
             "frame": idx,
             "path": rec.last_path,
@@ -1040,6 +1379,41 @@ def main(argv=None):
               f"最高分 {cands[0].score if cands else 0}", flush=True)
         if args.out and len(results) % 10 == 0:
             _write_results(args, box, results, rec, t0)
+    # 段轨迹约束后处理（匀速预测/跳段双框），再统一转 dict
+    for r in results:
+        r["candidates"] = [Candidate(c["x"], c["y"], c["w"], c["h"], c["score"],
+                                     c["source"], c["status"], c["matched_text"],
+                                     c["detail"]) for c in r["candidates"]]
+        for c, orig in zip(r["candidates"], [x for x in r["candidates"]]):
+            c.sources = [c.source]
+    # 还原 sources（OCR锚点判断需要）
+    for i, r in enumerate(results):
+        src_map = {(round(c.x,1), round(c.y,1)): c.sources for c in all_cands[i]} if i < len(all_cands) else {}
+        for c in r["candidates"]:
+            c.sources = src_map.get((round(c.x,1), round(c.y,1)), [c.source])
+    if args.technique != "template" and results:
+        # 关键帧OCR锚点：每段首/中/末帧原分辨率检测，给轨迹拟合锚点
+        segs, _st = [], 0
+        for _i in range(1, len(results)):
+            if _i < len(cuts) and cuts[_i]:
+                segs.append((_st, _i)); _st = _i
+        segs.append((_st, len(results)))
+        want = sorted({x for a, b in segs for x in (list(range(a, b)) if b - a <= 8 else list(range(a, b, 5)) + [b - 1])})
+        try:
+            for idx, frame, _fps in iter_frames(args.input, args.max_frames, args.stride):
+                if idx in want:
+                    oc = rec._ocr_candidates(frame, passes=3)
+                    if oc:
+                        all_cands[idx] = list(all_cands[idx]) + oc
+        except Exception as e:
+            safe_print(f"[警告] 关键帧锚点失败: {e}", flush=True)
+    results = refine_trajectory(results, all_cands, cuts, box, args.text, args.max_boxes)
+    for r in results:
+        r["candidates"] = [{**asdict(c),
+                            "x": round(float(c.x), 1), "y": round(float(c.y), 1),
+                            "w": round(float(c.w), 1), "h": round(float(c.h), 1),
+                            "score": round(float(c.score), 4)}
+                           for c in r["candidates"]]
     summary = _summary(results, rec, t0, args)
     out = {"target_text": args.text, "first_box": box, "summary": summary,
            "frames": results}

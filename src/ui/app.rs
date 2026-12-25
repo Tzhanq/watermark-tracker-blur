@@ -1,13 +1,16 @@
-//! GUI v2：严格按已确认 UI 草稿 v21（1720x940）实现。
-//! 三栏：左控制 / 中预览+底部进度 / 右异常列表。白天/黑夜主题切换。
+//! GUI v2：按 UI 草稿 v26（1720x940）实现（左下挤控件移右上异常面板区，
+//! 底部加预览倍速下拉）。三栏：左控制 / 中预览+底部进度 / 右异常列表。
+//! 预览走 ui::preview 后台解码+帧缓存+预取，UI 线程不等解码。
 //! 识别与导出状态机、框编辑（选中/拖动/四种删除/撤销/还原）、
-//! 预览 Ctrl+滚轮以鼠标为中心缩放 + 平移 + 双击恢复适应窗口。
+//! 预览滚轮以鼠标为中心缩放（Ctrl+滚轮兼容） + 平移 + 双击恢复适应窗口。
 //! 识别接 io::recognize 子进程（PP-OCRv6 medium+v5_server+模板），
 //! 导出走 io::pipeline::export_with_boxes（逐帧多框/羽化/圆角/VBR 码率对齐）；
 //! 演示数据时只走状态进度（不生成文件）。
 
-use crate::core::frame::Rect as ImgRect;
-use crate::io::ffmpeg::{extract_frame, find_ffmpeg, probe, VideoInfo};
+use crate::core::blur::blur_rects_styled;
+use crate::core::frame::{Rect as ImgRect, RgbFrame};
+use crate::io::ffmpeg::{find_ffmpeg, probe, VideoInfo};
+use crate::ui::preview::{PreviewEngine, PreviewFrame};
 use crate::io::pipeline::{export_with_boxes, ExportOptions, ExportReport, ProcessError};
 use crate::io::ffmpeg::{BitrateMode, VideoCodec};
 use crate::io::recognize::{first_frame_ocr, recognize_video_with_options, warmup_ocr, write_crop_bmp, RecognitionResult};
@@ -16,6 +19,41 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+/// 预览倍速下拉选项（默认 1.0 倍，下标 4）。
+/// 「逐帧预览」为最低档：每秒只推进 1 帧，逐帧看清每一帧的框。
+pub const SPEED_LABELS: [&str; 9] = [
+    "逐帧预览", "0.25 倍", "0.5 倍", "0.75 倍", "1.0 倍", "1.25 倍", "1.5 倍", "2.0 倍", "3.0 倍",
+];
+pub const SPEED_DEFAULT_IDX: usize = 4;
+/// 长按右/D 触发 2 倍速的阈值（秒）；短于它松开是「下一秒」。
+pub const LONG_PRESS_SECS: f64 = 0.3;
+/// 空格+左键拖动超过此距离（设计像素）算拖画面，松开空格不再触发播放/暂停。
+pub const SPACE_DRAG_THRESHOLD: f32 = 4.0;
+
+pub fn speed_factor(idx: usize, fps: f64) -> f64 {
+    match idx {
+        0 => 1.0 / fps.max(1.0), // 逐帧预览：每秒 1 帧
+        1 => 0.25,
+        2 => 0.5,
+        3 => 0.75,
+        5 => 1.25,
+        6 => 1.5,
+        7 => 2.0,
+        8 => 3.0,
+        _ => 1.0,
+    }
+}
+
+/// 空格松开时是否触发播放/暂停：期间拖过画面就不触发（区分单击与拖动）。
+pub fn space_release_toggles(dragged: bool) -> bool {
+    !dragged
+}
+
+/// 右/D 按住时长是否已达到长按 2 倍速阈值。
+pub fn long_press_triggered(held_secs: f64) -> bool {
+    held_secs >= LONG_PRESS_SECS
+}
 
 const DESIGN_W: f32 = 1720.0;
 const DESIGN_H: f32 = 940.0;
@@ -42,6 +80,404 @@ struct Snapshot {
     frames: Vec<Vec<EditBox>>,
     delete_all_fp: bool,
     removed_fp: Vec<(usize, EditBox)>,
+    fp_deleted_frames: std::collections::HashSet<usize>,
+}
+
+/// 识别参数快照：识别完再点开始默认无效；模式/OCR遍数/每帧框数/
+/// 框参数（边距/强度/羽化/圆角）/水印文字任一变更后，再点开始才有效重识别。
+#[derive(Clone, PartialEq, Debug)]
+struct RecParams {
+    technique_idx: usize,
+    ocr_passes: u32, // 有效遍数（纯模板为 0）
+    max_boxes_idx: usize,
+    padding: f32,
+    strength: f32,
+    feather: f32,
+    corner: f32,
+    text: String,
+}
+
+fn params_changed(snapshot: Option<&RecParams>, current: &RecParams) -> bool {
+    match snapshot {
+        Some(snap) => snap != current,
+        None => true,
+    }
+}
+
+/// 开始识别的文字校验：纯模板（0）靠框选像素模板跟踪，不填水印
+/// 文字也能开始（填了则多一层字形模板）；混合/纯OCR 必须有文字，
+/// 为空时拦截并提示先点「首帧识别」填充或手动填写。
+/// 返回 Some(提示) 表示拦截，None 表示可开始。
+fn recognition_text_gate(technique_idx: usize, text: &str) -> Option<&'static str> {
+    if technique_idx != 0 && text.trim().is_empty() {
+        Some("请先填写水印文字（或点「首帧识别」自动填充）。纯模板模式可不填文字直接开始。")
+    } else {
+        None
+    }
+}
+
+/// 模糊参数从源视频像素映射到预览帧像素后的值。
+/// 边距/强度/羽化/圆角在界面与导出里都是源像素；预览帧是降采样过的
+/// （≤960×720），直接把源像素数套到预览帧上会把效果放大数倍，
+/// 所以四者统一乘预览/源缩放比，与导出保持同一比例。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScaledBlurParams {
+    /// 预览帧 / 源视频的线性缩放比（宽高比的平均，吸收取偶数误差）
+    pub scale: f32,
+    pub padding: f32,
+    /// 模糊半径（强度）：源半径 × scale，四舍五入且至少 1
+    pub radius: u32,
+    pub feather: f32,
+    pub corner: f32,
+}
+
+pub fn scaled_blur_params(
+    video_w: u32,
+    video_h: u32,
+    preview_w: u32,
+    preview_h: u32,
+    padding: f32,
+    strength: f32,
+    feather: f32,
+    corner: f32,
+) -> ScaledBlurParams {
+    let scale = if video_w == 0 || video_h == 0 || preview_w == 0 || preview_h == 0 {
+        1.0
+    } else {
+        (preview_w as f32 / video_w as f32 + preview_h as f32 / video_h as f32) / 2.0
+    };
+    ScaledBlurParams {
+        scale,
+        padding: padding * scale,
+        radius: (strength * scale).round().max(1.0) as u32,
+        feather: feather * scale,
+        corner: corner * scale,
+    }
+}
+
+/// 在预览帧上渲染与导出完全同算法的模糊效果：导出走
+/// `io::pipeline::export_with_boxes` → `core::blur::blur_rects_styled`
+/// （源分辨率、源像素参数）；这里调用同一个函数，只是帧与参数先按
+/// `scaled_blur_params` 缩到预览分辨率。预览帧与源同尺寸时，
+/// 结果与导出逐字节一致（有单测锁定）。
+///
+/// `boxes_norm` 为归一化框 (x, y, w, h)，与导出时
+/// 「归一化 → 源像素」同一组框（当前帧全部框，含疑似误报——
+/// 导出也会模糊它们，预览如实呈现，删掉才不模糊）。
+pub fn render_blur_preview(
+    preview_w: u32,
+    preview_h: u32,
+    preview_rgb: &[u8],
+    video_w: u32,
+    video_h: u32,
+    boxes_norm: &[(f32, f32, f32, f32)],
+    padding: f32,
+    strength: f32,
+    feather: f32,
+    corner: f32,
+) -> RgbFrame {
+    let mut frame = RgbFrame::new(preview_w, preview_h);
+    let n = frame.data.len().min(preview_rgb.len());
+    frame.data[..n].copy_from_slice(&preview_rgb[..n]);
+    if boxes_norm.is_empty() {
+        return frame;
+    }
+    let p = scaled_blur_params(
+        video_w, video_h, preview_w, preview_h, padding, strength, feather, corner,
+    );
+    let rects: Vec<ImgRect> = boxes_norm
+        .iter()
+        .map(|&(x, y, w, h)| {
+            ImgRect::new(
+                x * preview_w as f32,
+                y * preview_h as f32,
+                w * preview_w as f32,
+                h * preview_h as f32,
+            )
+        })
+        .collect();
+    blur_rects_styled(&mut frame, &rects, p.padding, p.radius, p.feather, p.corner);
+    frame
+}
+
+/// 预览纹理缓存键：显示帧、框位置、四个模糊参数任一变化都必须重渲染；
+/// 全等则复用纹理，静止画面不重复算模糊、不重复上传。
+/// 参数用 to_bits 精确比较——羽化滑杆拖动中每个新值都立即触发重渲染，
+/// 不做量化节流（量化会让小步拖动看起来没反应）。
+#[derive(Clone, PartialEq, Debug)]
+struct BlurPreviewKey {
+    displayed_frame: Option<usize>,
+    /// 预览帧 Arc 地址：换视频后帧号相同但画面不同，靠它区分
+    frame_addr: usize,
+    video_w: u32,
+    video_h: u32,
+    preview_w: u32,
+    preview_h: u32,
+    boxes: Vec<(u64, [u32; 4])>,
+    padding_bits: u32,
+    strength_bits: u32,
+    feather_bits: u32,
+    corner_bits: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blur_preview_key(
+    displayed_frame: Option<usize>,
+    frame_addr: usize,
+    video_w: u32,
+    video_h: u32,
+    preview_w: u32,
+    preview_h: u32,
+    boxes: &[EditBox],
+    padding: f32,
+    strength: f32,
+    feather: f32,
+    corner: f32,
+) -> BlurPreviewKey {
+    BlurPreviewKey {
+        displayed_frame,
+        frame_addr,
+        video_w,
+        video_h,
+        preview_w,
+        preview_h,
+        boxes: boxes
+            .iter()
+            .map(|b| {
+                (
+                    b.id,
+                    [
+                        b.rect.left().to_bits(),
+                        b.rect.top().to_bits(),
+                        b.rect.width().to_bits(),
+                        b.rect.height().to_bits(),
+                    ],
+                )
+            })
+            .collect(),
+        // 无框时参数不影响画面，键里归零，避免拖滑杆白白重上传整帧
+        padding_bits: if boxes.is_empty() { 0 } else { padding.to_bits() },
+        strength_bits: if boxes.is_empty() { 0 } else { strength.to_bits() },
+        feather_bits: if boxes.is_empty() { 0 } else { feather.to_bits() },
+        corner_bits: if boxes.is_empty() { 0 } else { corner.to_bits() },
+    }
+}
+
+/// 把增量已识别结果合并进预览帧表（识别中/暂停预览用）。
+/// 只追加 `applied..res.frames.len()` 的新帧：已合并帧的框 id 与
+/// 用户在暂停预览时的选中/手动调整不被后续增量冲掉；暂停本身
+/// 不调用这里、更不清空，拖进度条即可逐帧看已识别部分的框。
+/// 框大小与最终结果一致：以用户框选大小全局锁定，只取候选位置。
+/// 返回新的已合并帧数。
+fn merge_partial_frames(
+    frames: &mut Vec<Vec<EditBox>>,
+    applied: usize,
+    res: &RecognitionResult,
+    vw: f32,
+    vh: f32,
+    locked: Option<(f32, f32)>,
+    next_id: &mut u64,
+) -> usize {
+    if res.frames.len() <= applied {
+        return applied;
+    }
+    if frames.len() < res.frames.len() {
+        frames.resize_with(res.frames.len(), Vec::new);
+    }
+    for fi in applied..res.frames.len() {
+        let mut boxes = Vec::new();
+        for c in &res.frames[fi] {
+            let id = *next_id;
+            *next_id += 1;
+            boxes.push(EditBox {
+                id,
+                rect: {
+                    let (lw, lh) = locked.unwrap_or((c.rect.w / vw, c.rect.h / vh));
+                    egui::Rect::from_min_size(
+                        egui::pos2(c.rect.x / vw, c.rect.y / vh),
+                        egui::vec2(lw, lh),
+                    )
+                },
+                kind: if c.suspected {
+                    BoxKind::FalsePositive
+                } else {
+                    BoxKind::Watermark
+                },
+            });
+        }
+        frames[fi] = boxes;
+    }
+    res.frames.len()
+}
+
+/// 当前帧在预览里应显示的框。识别进行中（含暂停）只显示本轮已
+/// 识别到的帧的框与手动框：重识别时未识别到的帧若还留着上一轮
+/// 结果，不能冒充本轮结果给用户看；识别结束/失败后全部恢复显示。
+fn visible_boxes(
+    boxes: &[EditBox],
+    recognizing: bool,
+    current_frame: usize,
+    partial_applied: usize,
+) -> Vec<EditBox> {
+    if !recognizing || current_frame < partial_applied {
+        return boxes.to_vec();
+    }
+    boxes.iter().filter(|b| b.kind == BoxKind::Manual).copied().collect()
+}
+
+/// 单帧异常分类（颜色映射的唯一依据，列表/进度条/徽标/图例共用）：
+/// - Normal：有可信水印框/手动框（绿色）
+/// - Suspected：只有低分/疑似/预测位候选（FalsePositive），或可信框
+///   旁另有疑似框——一律橙色，绝不标红
+/// - Unrecognized：一个框都没有，完全未识别——一律红色
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FrameClass {
+    Normal,
+    Suspected,
+    Unrecognized,
+    /// 疑似框已被用户删除且删后无框：已处理，无异常条，
+    /// 绝不因删误报变成红色未识别
+    Resolved,
+}
+
+#[cfg(test)]
+fn classify_frame(boxes: &[EditBox]) -> FrameClass {
+    classify_frame_resolved(boxes, false)
+}
+
+fn classify_frame_resolved(boxes: &[EditBox], fp_deleted: bool) -> FrameClass {
+    let has_wm = boxes.iter().any(|b| b.kind != BoxKind::FalsePositive);
+    let has_fp = boxes.iter().any(|b| b.kind == BoxKind::FalsePositive);
+    if has_fp {
+        FrameClass::Suspected
+    } else if has_wm {
+        FrameClass::Normal
+    } else if fp_deleted {
+        FrameClass::Resolved
+    } else {
+        FrameClass::Unrecognized
+    }
+}
+
+/// 「删除所有误报」：只删橙色疑似框（FalsePositive），可信/手动框
+/// 与红色未识别帧（无框）一律不动。删后无框的帧记入 resolved，
+/// 其橙色异常条消失且不转红；返回被删框供取消勾选恢复。
+fn remove_false_positives(
+    frames: &mut [Vec<EditBox>],
+    resolved: &mut std::collections::HashSet<usize>,
+) -> Vec<(usize, EditBox)> {
+    let mut removed = Vec::new();
+    for (i, boxes) in frames.iter_mut().enumerate() {
+        let before = boxes.len();
+        let mut kept = Vec::new();
+        for b in boxes.drain(..) {
+            if b.kind == BoxKind::FalsePositive {
+                removed.push((i, b));
+            } else {
+                kept.push(b);
+            }
+        }
+        *boxes = kept;
+        if before > 0 && boxes.is_empty() {
+            resolved.insert(i);
+        }
+    }
+    removed
+}
+
+/// 取消「删除所有误报」：恢复橙色疑似框，resolved 标记随之解除，
+/// 对应帧回到橙色疑似；红色未识别帧全程不受影响。
+fn restore_false_positives(
+    frames: &mut [Vec<EditBox>],
+    resolved: &mut std::collections::HashSet<usize>,
+    removed: Vec<(usize, EditBox)>,
+) {
+    for (i, b) in removed {
+        if i < frames.len() {
+            frames[i].push(b);
+            resolved.remove(&i);
+        }
+    }
+}
+
+/// 删单个框的状态联动：删疑似框后无框 -> Resolved（橙条消失不转红）；
+/// 删可信/手动框后无框 -> 解除 Resolved，回到红色未识别（必须处理）。
+fn delete_box_from(
+    frames: &mut [Vec<EditBox>],
+    resolved: &mut std::collections::HashSet<usize>,
+    id: u64,
+) {
+    for (i, boxes) in frames.iter_mut().enumerate() {
+        if let Some(pos) = boxes.iter().position(|b| b.id == id) {
+            let kind = boxes[pos].kind;
+            boxes.remove(pos);
+            if boxes.is_empty() {
+                if kind == BoxKind::FalsePositive {
+                    resolved.insert(i);
+                } else {
+                    resolved.remove(&i);
+                }
+            }
+            return;
+        }
+    }
+}
+
+/// 异常行：(起始帧, 结束帧, 是否未识别)。同类连续帧合并成段；
+/// 红色未识别段排在橙色疑似段之前（规格：红在上、橙在下），
+/// 各组内按帧号顺序。suspected 段 is_unrec=false（橙），
+/// unrecognized 段 is_unrec=true（红）。
+fn anomaly_rows_from(
+    frames: &[Vec<EditBox>],
+    resolved: &std::collections::HashSet<usize>,
+) -> Vec<(usize, usize, bool)> {
+    let mut unrec_rows = Vec::new();
+    let mut suspected_rows = Vec::new();
+    let mut i = 0;
+    while i < frames.len() {
+        let class = classify_frame_resolved(&frames[i], resolved.contains(&i));
+        if class == FrameClass::Normal || class == FrameClass::Resolved {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < frames.len()
+            && classify_frame_resolved(&frames[i], resolved.contains(&i)) == class
+        {
+            i += 1;
+        }
+        if class == FrameClass::Unrecognized {
+            unrec_rows.push((start, i - 1, true));
+        } else {
+            suspected_rows.push((start, i - 1, false));
+        }
+    }
+    unrec_rows.extend(suspected_rows);
+    unrec_rows
+}
+
+/// (已框到帧, 疑似帧, 未识别帧)：疑似帧只计橙色类，不再同时计入
+/// 未识别（旧逻辑把只有疑似框的帧算未识别，导致异常条全红）。
+fn summary_from(
+    frames: &[Vec<EditBox>],
+    resolved: &std::collections::HashSet<usize>,
+) -> (usize, usize, usize) {
+    let mut boxed = 0;
+    let mut fp = 0;
+    let mut unrec = 0;
+    for (i, boxes) in frames.iter().enumerate() {
+        match classify_frame_resolved(boxes, resolved.contains(&i)) {
+            FrameClass::Normal | FrameClass::Resolved => boxed += 1,
+            FrameClass::Suspected => {
+                fp += 1;
+                if boxes.iter().any(|b| b.kind != BoxKind::FalsePositive) {
+                    boxed += 1;
+                }
+            }
+            FrameClass::Unrecognized => unrec += 1,
+        }
+    }
+    (boxed, fp, unrec)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +501,8 @@ struct RecShared {
     progress: (usize, usize),
     result: Option<Result<RecognitionResult, String>>,
     running: bool,
+    /// 增量已识别结果（脚本每 10 帧落盘）：识别中/暂停时预览已识别框
+    partial: Option<RecognitionResult>,
 }
 
 #[derive(Default)]
@@ -175,6 +613,9 @@ pub struct App {
     pending_manual: Option<(usize, egui::Vec2, egui::Vec2)>, // 待传播(帧,位移,手动框大小)
     propagate_dir_idx: usize, // 0只向前 1只向后 2前后都改(默认)
     rec_paused: bool,
+    /// 本轮识别已合并进预览的帧数（增量结果）：暂停时这些帧的框可预览，
+    /// 暂停不清空；未识别到的帧不显示旧结果冒充新结果
+    rec_partial_applied: usize,
     codec_idx: usize,     // 0 H.264 1 H.265
     bitrate_idx: usize,   // 0跟随源 1固定质量
     open_dropdown: Option<usize>,
@@ -191,14 +632,29 @@ pub struct App {
     selected: Option<u64>,
     delete_all_fp: bool,
     removed_fp: Vec<(usize, EditBox)>,
+    /// 疑似框已被用户删除、且删后无框的帧：已处理，不转红色未识别
+    fp_deleted_frames: std::collections::HashSet<usize>,
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
     demo: bool,
     demo_summary: Option<(usize, usize, usize)>, // 已框到, 疑似误报帧, 未识别帧（草稿演示数）
     phase: Phase,
+    rec_params_snapshot: Option<RecParams>, // 上次识别实际用的参数
     phase_started: Option<Instant>,
     playing: bool,
-    last_play_tick: Option<Instant>,
+    /// 播放时钟锚点：(锚点时刻, 锚点帧位置)；位置 = 锚点帧 + 流逝*fps*倍速，
+    /// 解码跟不上时跳帧追赶而不是整体变慢。
+    play_anchor: Option<(Instant, f64)>,
+    speed_idx: usize, // 预览倍速下拉下标，默认 1.0 倍
+    // 键盘状态：空格单击/拖动区分、右/D 短按/长按区分
+    space_down: bool,
+    space_dragged: bool,
+    space_drag_dist: f32,
+    fwd_right_down: bool,
+    fwd_d_down: bool,
+    fwd_down_since: Option<Instant>,
+    fwd_long_active: bool, // 长按 2 倍速进行中
+    fwd_was_playing: bool, // 长按开始前是否在播放（松开恢复原状态+下拉速度）
     // 预览变换：zoom=1 适应窗口；pan 为显示偏移（设计坐标像素）
     zoom: f32,
     pan: egui::Vec2,
@@ -209,11 +665,15 @@ pub struct App {
     pan_drag: Option<egui::Pos2>,
     right_press_box: Option<u64>,
     scrubbing: bool,
-    // 真实画面
+    // 真实画面：后台预览引擎（常驻解码+缓存+预取），UI 只取已解好的帧
+    preview: PreviewEngine,
     texture: Option<egui::TextureHandle>,
-    texture_dirty: bool,
-    preview_rgb: Option<(u32, u32, Vec<u8>)>,
-    loaded_frame: Option<usize>,
+    preview_rgb: Option<Arc<PreviewFrame>>,
+    displayed_frame: Option<usize>, // 当前纹理实际显示的帧号
+    /// 当前纹理对应的模糊预览缓存键（帧/框/边距/强度/羽化/圆角）
+    blur_tex_key: Option<BlurPreviewKey>,
+    /// 正在拖动的模糊滑杆：0边距 1强度 2羽化 3圆角；拖动中画参数参考线
+    blur_slider_active: Option<usize>,
     shared: Arc<Mutex<SharedState>>,
     rec_shared: Arc<Mutex<RecShared>>,
     ocr_shared: Arc<Mutex<OcrShared>>,
@@ -221,6 +681,7 @@ pub struct App {
     frame_counter: u64,
     last_window_rect: Option<egui::Rect>,
     screenshot_path: Option<String>,
+    screenshot_sent: bool,
 }
 
 impl Default for App {
@@ -246,9 +707,13 @@ impl Default for App {
             pending_manual: None,
             propagate_dir_idx: 2,
             rec_paused: false,
+            rec_partial_applied: 0,
             codec_idx: 0,
             bitrate_idx: 0,
-            open_dropdown: None,
+            open_dropdown: std::env::var("WATERMARK_UI_OPEN_DROPDOWN")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|v| *v <= 8),
             output_name: String::new(),
             direct_export: false,
             status: String::new(),
@@ -261,14 +726,25 @@ impl Default for App {
             selected: None,
             delete_all_fp: false,
             removed_fp: Vec::new(),
+            fp_deleted_frames: std::collections::HashSet::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             demo: false,
             demo_summary: None,
             phase: Phase::Idle,
+            rec_params_snapshot: None,
             phase_started: None,
             playing: false,
-            last_play_tick: None,
+            play_anchor: None,
+            speed_idx: SPEED_DEFAULT_IDX,
+            space_down: false,
+            space_dragged: false,
+            space_drag_dist: 0.0,
+            fwd_right_down: false,
+            fwd_d_down: false,
+            fwd_down_since: None,
+            fwd_long_active: false,
+            fwd_was_playing: false,
             zoom: 1.0,
             pan: egui::Vec2::ZERO,
             drag_box: None,
@@ -277,10 +753,12 @@ impl Default for App {
             pan_drag: None,
             right_press_box: None,
             scrubbing: false,
+            preview: PreviewEngine::new(),
             texture: None,
-            texture_dirty: false,
             preview_rgb: None,
-            loaded_frame: None,
+            displayed_frame: None,
+            blur_tex_key: None,
+            blur_slider_active: None,
             shared: Arc::new(Mutex::new(SharedState::default())),
             rec_shared: Arc::new(Mutex::new(RecShared::default())),
             ocr_shared: Arc::new(Mutex::new(OcrShared::default())),
@@ -288,6 +766,7 @@ impl Default for App {
             frame_counter: 0,
             last_window_rect: None,
             screenshot_path: std::env::var("WATERMARK_UI_SCREENSHOT").ok(),
+            screenshot_sent: false,
         };
         // 软件打开立即后台预热OCR，框选松手只走请求（首帧≤0.3秒目标）。
         warmup_ocr();
@@ -310,6 +789,7 @@ impl App {
             frames: self.frames.clone(),
             delete_all_fp: self.delete_all_fp,
             removed_fp: self.removed_fp.clone(),
+            fp_deleted_frames: self.fp_deleted_frames.clone(),
         }
     }
 
@@ -327,6 +807,7 @@ impl App {
         self.frames = snap.frames;
         self.delete_all_fp = snap.delete_all_fp;
         self.removed_fp = snap.removed_fp;
+        self.fp_deleted_frames = snap.fp_deleted_frames;
         self.selected = None;
         self.demo_summary = None;
     }
@@ -351,9 +832,7 @@ impl App {
 
     fn delete_box(&mut self, id: u64) {
         self.push_undo();
-        for boxes in self.frames.iter_mut() {
-            boxes.retain(|b| b.id != id);
-        }
+        delete_box_from(&mut self.frames, &mut self.fp_deleted_frames, id);
         if self.selected == Some(id) {
             self.selected = None;
         }
@@ -366,26 +845,14 @@ impl App {
         }
         self.push_undo();
         if on {
-            self.removed_fp.clear();
-            for (i, boxes) in self.frames.iter_mut().enumerate() {
-                let mut kept = Vec::new();
-                for b in boxes.drain(..) {
-                    if b.kind == BoxKind::FalsePositive {
-                        self.removed_fp.push((i, b));
-                    } else {
-                        kept.push(b);
-                    }
-                }
-                *boxes = kept;
-            }
-            self.status = "已删除所有疑似误报框（取消勾选可恢复）。".to_string();
+            // 只联动橙色疑似框/异常条；红色未识别帧不受影响、不被删，
+            // 删后无框的疑似帧记为已处理，橙条消失且不转红
+            self.removed_fp =
+                remove_false_positives(&mut self.frames, &mut self.fp_deleted_frames);
+            self.status = "已删除所有疑似误报框（取消勾选可恢复，红色未识别不受影响）。".to_string();
         } else {
             let removed = std::mem::take(&mut self.removed_fp);
-            for (i, b) in removed {
-                if i < self.frames.len() {
-                    self.frames[i].push(b);
-                }
-            }
+            restore_false_positives(&mut self.frames, &mut self.fp_deleted_frames, removed);
             self.status = "已恢复疑似误报框。".to_string();
         }
         self.delete_all_fp = on;
@@ -396,83 +863,221 @@ impl App {
         matches!(self.phase, Phase::Recognized | Phase::Exporting | Phase::Done)
     }
 
-    /// (已框到帧, 疑似误报帧, 未识别帧)
+    /// (已框到帧, 疑似误报帧, 未识别帧)：分类见 classify_frame，
+    /// 疑似（橙）与完全未识别（红）严格分开计数。
     fn summary(&self) -> (usize, usize, usize) {
         if !self.recognized() {
             return (0, 0, 0);
         }
-        let mut boxed = 0;
-        let mut fp = 0;
-        let mut unrec = 0;
-        for boxes in &self.frames {
-            let has_wm = boxes.iter().any(|b| b.kind != BoxKind::FalsePositive);
-            let has_fp = boxes.iter().any(|b| b.kind == BoxKind::FalsePositive);
-            if has_wm {
-                boxed += 1;
-            } else {
-                unrec += 1;
-            }
-            if has_fp {
-                fp += 1;
-            }
-        }
-        (boxed, fp, unrec)
+        summary_from(&self.frames, &self.fp_deleted_frames)
     }
 
-    /// 异常行：(起始帧0based, 结束帧0based, 是否未识别)；未识别连续段合并。
+    /// 异常行：(起始帧0based, 结束帧0based, 是否未识别)；
+    /// 未识别（红）段在上、疑似（橙）段在下，同类连续帧合并。
     fn anomaly_rows(&self) -> Vec<(usize, usize, bool)> {
         if !self.recognized() {
             return Vec::new();
         }
-        let mut rows = Vec::new();
-        let mut i = 0;
-        while i < self.frames.len() {
-            let has_wm = self.frames[i].iter().any(|b| b.kind != BoxKind::FalsePositive);
-            if !has_wm {
-                let start = i;
-                while i < self.frames.len()
-                    && !self.frames[i].iter().any(|b| b.kind != BoxKind::FalsePositive)
-                {
-                    i += 1;
-                }
-                rows.push((start, i - 1, true));
-            } else {
-                if self.frames[i].iter().any(|b| b.kind == BoxKind::FalsePositive) {
-                    rows.push((i, i, false));
-                }
-                i += 1;
-            }
-        }
-        rows
+        anomaly_rows_from(&self.frames, &self.fp_deleted_frames)
     }
 
     fn current_boxes(&self) -> &[EditBox] {
         self.frames.get(self.current_frame).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
+    /// 跳到某帧（按钮/键盘/拖进度条/异常列表共用）：只登记目标帧，
+    /// 后台引擎解码+预取，画面由 draw_center 取缓存显示，UI 不阻塞。
     fn goto_frame(&mut self, frame: usize) {
         self.current_frame = frame.min(self.total_frames.saturating_sub(1));
         self.selected = None;
-        self.load_real_frame();
+        self.preview.request(self.current_frame);
+        if self.playing {
+            // 播放中跳转：新帧已显示才重锚时钟，没显示先缓冲等它
+            self.play_anchor = if self.displayed_frame == Some(self.current_frame) {
+                Some((Instant::now(), self.current_frame as f64))
+            } else {
+                None
+            };
+        }
     }
 
-    fn load_real_frame(&mut self) {
-        if self.demo {
-            return;
+    fn effective_speed(&self) -> f64 {
+        if self.fwd_long_active {
+            2.0
+        } else {
+            speed_factor(self.speed_idx, self.fps)
         }
-        let (Some(path), Some(info)) = (self.input_path.clone(), self.info.clone()) else {
-            return;
-        };
-        if self.loaded_frame == Some(self.current_frame) {
-            return;
-        }
-        if let Ok(ffmpeg) = find_ffmpeg() {
-            let t = self.current_frame as f64 / self.fps.max(1.0);
-            if let Ok(frame) = extract_frame(&ffmpeg, &path, &info, t) {
-                self.preview_rgb = Some((frame.width, frame.height, frame.data));
-                self.texture_dirty = true;
-                self.loaded_frame = Some(self.current_frame);
+    }
+
+    /// 当前播放位置（帧，含小数）；未播放时为当前帧。
+    fn play_position(&self) -> f64 {
+        match self.play_anchor {
+            Some((t, frame)) if self.playing => {
+                frame + t.elapsed().as_secs_f64() * self.fps.max(1.0) * self.effective_speed()
             }
+            _ => self.current_frame as f64,
+        }
+    }
+
+    fn start_playing(&mut self) {
+        if self.total_frames == 0 {
+            return;
+        }
+        if self.current_frame + 1 >= self.total_frames {
+            self.current_frame = 0;
+        }
+        self.playing = true;
+        // 当前帧还没显示出来就先缓冲（锚点为空），tick 里等它显示后再起时钟
+        self.play_anchor = if self.displayed_frame == Some(self.current_frame) {
+            Some((Instant::now(), self.current_frame as f64))
+        } else {
+            None
+        };
+        self.preview.request(self.current_frame);
+    }
+
+    fn pause_playing(&mut self) {
+        self.playing = false;
+        self.play_anchor = None;
+    }
+
+    fn toggle_play(&mut self) {
+        if self.playing {
+            self.pause_playing();
+        } else {
+            self.start_playing();
+        }
+    }
+
+    /// 改倍速下拉：播放中以当前位置重锚，不跳帧。
+    fn set_speed_idx(&mut self, idx: usize) {
+        let pos = self.play_position();
+        self.speed_idx = idx.min(SPEED_LABELS.len() - 1);
+        if self.playing && !self.fwd_long_active {
+            self.play_anchor = Some((Instant::now(), pos));
+        }
+        self.status = format!("预览倍速：{}", SPEED_LABELS[self.speed_idx]);
+    }
+
+    fn sec_frames(&self) -> usize {
+        self.fps.round().max(1.0) as usize
+    }
+
+    /// 键盘：空格单击播放/暂停（空格+左键拖画面不误触）、左/A 上一秒、
+    /// 右/D 短按下一秒/长按 0.3 秒 2 倍速（松开恢复下拉速度与原播放状态）、
+    /// 逗号上一帧、句号下一帧。输入框打字时全部不触发。
+    fn handle_keyboard(&mut self, ctx: &egui::Context) {
+        let typing = ctx.memory(|m| m.focused().is_some());
+        if typing {
+            return;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        for ev in events {
+            let egui::Event::Key { key, pressed, repeat, modifiers, .. } = ev else {
+                continue;
+            };
+            if modifiers.ctrl || modifiers.command || modifiers.alt {
+                continue;
+            }
+            match key {
+                egui::Key::Space => {
+                    if pressed && !repeat {
+                        if self.open_dropdown.is_some() {
+                            // 下拉开着时空格只关下拉，不触发播放
+                            self.open_dropdown = None;
+                            self.space_dragged = true;
+                        } else {
+                            self.space_dragged = false;
+                        }
+                        self.space_down = true;
+                        self.space_drag_dist = 0.0;
+                    } else if !pressed && self.space_down {
+                        self.space_down = false;
+                        if space_release_toggles(self.space_dragged) {
+                            self.toggle_play();
+                        }
+                    }
+                }
+                egui::Key::ArrowLeft | egui::Key::A => {
+                    if pressed && self.open_dropdown.is_none() {
+                        let cur = self.current_frame;
+                        self.goto_frame(cur.saturating_sub(self.sec_frames()));
+                    }
+                }
+                egui::Key::ArrowRight | egui::Key::D => {
+                    if pressed && !repeat {
+                        let first = !self.fwd_right_down && !self.fwd_d_down;
+                        if key == egui::Key::ArrowRight {
+                            self.fwd_right_down = true;
+                        } else {
+                            self.fwd_d_down = true;
+                        }
+                        if first && self.open_dropdown.is_none() {
+                            self.fwd_down_since = Some(Instant::now());
+                            self.fwd_long_active = false;
+                            self.fwd_was_playing = self.playing;
+                        }
+                    } else if !pressed {
+                        if key == egui::Key::ArrowRight {
+                            self.fwd_right_down = false;
+                        } else {
+                            self.fwd_d_down = false;
+                        }
+                        if !self.fwd_right_down && !self.fwd_d_down && self.fwd_down_since.is_some() {
+                            self.fwd_down_since = None;
+                            if self.fwd_long_active {
+                                // 松开：恢复下拉速度；长按前没在播就停回暂停
+                                let pos = self.play_position();
+                                self.fwd_long_active = false;
+                                if self.fwd_was_playing {
+                                    self.play_anchor = Some((Instant::now(), pos));
+                                } else {
+                                    self.pause_playing();
+                                }
+                            } else {
+                                // 短按：下一秒
+                                let cur = self.current_frame;
+                                self.goto_frame(cur + self.sec_frames());
+                            }
+                        }
+                    }
+                }
+                egui::Key::Comma => {
+                    if pressed && self.open_dropdown.is_none() {
+                        self.pause_playing();
+                        let cur = self.current_frame;
+                        self.goto_frame(cur.saturating_sub(1));
+                    }
+                }
+                egui::Key::Period => {
+                    if pressed && self.open_dropdown.is_none() {
+                        self.pause_playing();
+                        let cur = self.current_frame;
+                        self.goto_frame(cur + 1);
+                    }
+                }
+                egui::Key::Escape => {
+                    if pressed {
+                        self.open_dropdown = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // 长按判定：右/D 按住满 0.3 秒进入 2 倍速预览
+        if let Some(since) = self.fwd_down_since {
+            if !self.fwd_long_active && long_press_triggered(since.elapsed().as_secs_f64()) {
+                let pos = self.play_position();
+                self.fwd_long_active = true;
+                self.playing = true;
+                self.play_anchor = if self.displayed_frame == Some(self.current_frame) {
+                    Some((Instant::now(), pos))
+                } else {
+                    None
+                };
+                self.preview.request(self.current_frame);
+            }
+            ctx.request_repaint();
         }
     }
 
@@ -504,10 +1109,14 @@ impl App {
         self.demo = false;
         self.demo_summary = None;
         self.phase = Phase::Idle;
+        self.rec_params_snapshot = None;
+        self.rec_partial_applied = 0;
+        self.rec_paused = false;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.delete_all_fp = false;
         self.removed_fp.clear();
+        self.fp_deleted_frames.clear();
         self.selected = None;
         self.zoom = 1.0;
         self.pan = egui::Vec2::ZERO;
@@ -521,11 +1130,15 @@ impl App {
                 self.fps = info.fps;
                 self.duration = info.duration_sec;
                 self.total_frames = (info.estimated_frames() as usize).max(1);
+                self.preview.load(path.clone(), &info);
                 self.info = Some(info);
                 self.current_frame = 0;
                 self.frames = vec![Vec::new(); self.total_frames];
-                self.loaded_frame = None;
-                self.load_real_frame();
+                self.displayed_frame = None;
+                self.texture = None;
+                self.preview_rgb = None;
+                self.blur_tex_key = None;
+                self.pause_playing();
                 self.first_frame_hint = "在画面上拖框框住水印，松手自动识别文字".to_string();
                 crate::log::log(&format!("视频信息: {} fps={:.2} 时长={:.1}s 帧数={}", self.video_meta.clone(), self.fps, self.duration, self.total_frames));
                 self.status = "已导入视频：拖框框住完整水印，松手自动识别文字。".to_string();
@@ -566,12 +1179,10 @@ impl App {
     }
 
     fn start_first_frame_ocr(&mut self) {
-        if self.technique_idx == 0 {
-            // 纯模板零OCR：首帧不读字，文字手动填写
-            self.first_frame_hint = "纯模板模式：请手动填写水印文字".to_string();
-            self.status = "纯模板跟踪不使用OCR，请手动填写水印文字后开始识别。".to_string();
-            return;
-        }
+        // 任何模式（纯模板/混合/纯OCR）都有效：点了就用 OCR 读首帧
+        // 框选文字填入。纯模板填了文字多一层字形模板，不填也能靠
+        // 框选像素模板跟踪开始识别（见 recognition_text_gate）。
+        warmup_ocr();
         let (Some(path), Some(anchor)) = (self.input_path.clone(), self.anchor_box_px()) else {
             self.first_frame_hint = "先在画面上拖框框住完整水印，再点首帧识别".to_string();
             self.status = "请先拖框框住完整水印文字。".to_string();
@@ -588,15 +1199,19 @@ impl App {
         self.first_frame_hint = "首帧识别中…".to_string();
         let shared = self.ocr_shared.clone();
         // 只裁框内小图识别，不读整帧视频（首帧速度根源之一）
-        let crop = self.preview_rgb.as_ref().and_then(|(w, h, rgb)| {
-            write_crop_bmp(rgb, *w, *h, anchor).ok().map(|p| {
-                let info = self.info.as_ref();
-                let (vw, vh) = info.map(|i| (i.width, i.height)).unwrap_or((*w, *h));
-                let sx = *w as f32 / vw.max(1) as f32;
-                let sy = *h as f32 / vh.max(1) as f32;
-                (p, ImgRect::new(0.0, 0.0, (anchor.w * sx) + 16.0, (anchor.h * sy) + 16.0))
+        let crop = if self.displayed_frame == Some(self.current_frame) {
+            self.preview_rgb.as_ref().and_then(|f| {
+                write_crop_bmp(&f.data, f.width, f.height, anchor).ok().map(|p| {
+                    let info = self.info.as_ref();
+                    let (vw, vh) = info.map(|i| (i.width, i.height)).unwrap_or((f.width, f.height));
+                    let sx = f.width as f32 / vw.max(1) as f32;
+                    let sy = f.height as f32 / vh.max(1) as f32;
+                    (p, ImgRect::new(0.0, 0.0, (anchor.w * sx) + 16.0, (anchor.h * sy) + 16.0))
+                })
             })
-        });
+        } else {
+            None
+        };
         std::thread::spawn(move || {
             let result = match crop {
                 Some((cp, cb)) => first_frame_ocr(&cp, cb),
@@ -646,18 +1261,27 @@ impl App {
         self.selected = None;
         self.delete_all_fp = false;
         self.removed_fp.clear();
+        self.fp_deleted_frames.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.demo = false;
         self.demo_summary = None;
         self.phase = Phase::Idle;
+        self.rec_params_snapshot = None;
+        self.rec_partial_applied = 0;
+        self.rec_paused = false;
         self.phase_started = None;
-        self.playing = false;
+        self.pause_playing();
+        self.fwd_long_active = false;
+        self.fwd_down_since = None;
+        self.preview.clear();
         self.zoom = 1.0;
         self.pan = egui::Vec2::ZERO;
         self.texture = None;
         self.preview_rgb = None;
-        self.loaded_frame = None;
+        self.displayed_frame = None;
+        self.blur_tex_key = None;
+        self.blur_slider_active = None;
         crate::log::log("清除视频");
         self.status = "已清除视频，可重新选择或拖入。".to_string();
     }
@@ -692,13 +1316,28 @@ impl App {
         self.status = format!("已对前后{secs}秒按修正位置重新框选（Ctrl+Z可撤销）。");
     }
 
+    fn current_rec_params(&self) -> RecParams {
+        RecParams {
+            technique_idx: self.technique_idx,
+            ocr_passes: if self.technique_idx == 0 { 0 } else { (self.passes_idx.min(4) + 1) as u32 },
+            max_boxes_idx: self.max_boxes_idx,
+            padding: self.padding,
+            strength: self.strength,
+            feather: self.feather,
+            corner: self.corner,
+            text: self.text.trim().to_string(),
+        }
+    }
+
     fn start_recognition(&mut self) {
-        if self.recognized() {
-            self.status = "已识别完成，保留现有结果，不重新识别。清除视频后可重新识别。".to_string();
+        if self.recognized()
+            && !params_changed(self.rec_params_snapshot.as_ref(), &self.current_rec_params())
+        {
+            self.status = "已识别完成，参数没变，不重新识别。改模式/OCR遍数/框数/框参数后可重新识别。".to_string();
             return;
         }
-        if self.text.trim().is_empty() {
-            self.status = "请先填写水印文字（或点「首帧识别」）。".to_string();
+        if let Some(hint) = recognition_text_gate(self.technique_idx, &self.text) {
+            self.status = hint.to_string();
             return;
         }
         let (Some(path), Some(anchor)) = (self.input_path.clone(), self.anchor_box_px()) else {
@@ -710,8 +1349,10 @@ impl App {
             let mut r = self.rec_shared.lock().unwrap();
             r.running = true;
             r.result = None;
+            r.partial = None;
             r.progress = (0, self.total_frames.max(1));
         }
+        self.rec_partial_applied = 0;
         let shared = self.rec_shared.clone();
         let cancel = self.cancel.clone();
         let text = self.text.trim().to_string();
@@ -729,12 +1370,21 @@ impl App {
                     r.progress = (done, total);
                 }
             };
-            let result = recognize_video_with_options(&path, &text, anchor, total_hint, &technique, ocr_passes, max_boxes, Some(&pause_file), &progress, &cancel);
+            // 增量已识别结果进共享区，GUI 合并进预览：暂停后拖进度条
+            // 即可逐帧看已识别部分的框，暂停不清空已识别结果
+            let sp2 = shared.clone();
+            let on_partial = move |partial: RecognitionResult| {
+                if let Ok(mut r) = sp2.lock() {
+                    r.partial = Some(partial);
+                }
+            };
+            let result = recognize_video_with_options(&path, &text, anchor, total_hint, &technique, ocr_passes, max_boxes, Some(&pause_file), &progress, &on_partial, &cancel);
             if let Ok(mut r) = shared.lock() {
                 r.running = false;
                 r.result = Some(result);
             }
         });
+        self.rec_params_snapshot = Some(self.current_rec_params());
         crate::log::log(&format!("开始识别: 技术={} OCR遍数={} 文字={:?} 锚框={:.0},{:.0},{:.0},{:.0} 总帧={}", ["template","hybrid","ocr"][self.technique_idx.min(2)], if self.technique_idx==0 {0} else {self.passes_idx.min(4)+1}, self.text.trim(), anchor.x, anchor.y, anchor.w, anchor.h, self.total_frames));
         self.phase = Phase::Recognizing;
         self.phase_started = Some(Instant::now());
@@ -742,15 +1392,47 @@ impl App {
     }
 
     fn poll_recognition(&mut self) {
-        let (progress, taken) = {
+        let (progress, taken, partial) = {
             let Ok(mut r) = self.rec_shared.lock() else { return };
-            (r.progress, r.result.take())
+            (r.progress, r.result.take(), r.partial.take())
         };
+        // 增量已识别帧合并进预览（含暂停期间刚落盘的部分）；
+        // 只追加新帧，暂停预览的框不被冲掉，暂停不清空已识别结果
+        if self.phase == Phase::Recognizing {
+            if let Some(partial) = partial {
+                if partial.frames.len() > self.rec_partial_applied {
+                    let (vw, vh) = self
+                        .info
+                        .as_ref()
+                        .map(|i| (i.width as f32, i.height as f32))
+                        .unwrap_or((1.0, 1.0));
+                    let locked = self.anchor_box_px().map(|a| (a.w / vw, a.h / vh));
+                    let mut next_id = self.next_id;
+                    self.rec_partial_applied = merge_partial_frames(
+                        &mut self.frames,
+                        self.rec_partial_applied,
+                        &partial,
+                        vw,
+                        vh,
+                        locked,
+                        &mut next_id,
+                    );
+                    self.next_id = next_id;
+                }
+            }
+        }
         if self.phase == Phase::Recognizing && taken.is_none() {
-            self.status = format!(
-                "识别中…逐帧全画面识别 {}/{} 帧",
-                progress.0, progress.1
-            );
+            self.status = if self.rec_paused {
+                format!(
+                    "识别已暂停（已识别 {}/{} 帧）：可拖进度条/逐帧预览已识别框，点继续识别恢复。",
+                    progress.0, progress.1
+                )
+            } else {
+                format!(
+                    "识别中…逐帧全画面识别 {}/{} 帧（已识别帧可拖进度条预览框）",
+                    progress.0, progress.1
+                )
+            };
         }
         if let Some(result) = taken {
             match result {
@@ -759,6 +1441,7 @@ impl App {
                     crate::log::log(&format!("识别失败: {e}"));
                     self.phase = Phase::Idle;
                     self.phase_started = None;
+                    self.rec_paused = false;
                     self.status = e;
                 }
             }
@@ -803,10 +1486,13 @@ impl App {
         self.frames = frames;
         self.delete_all_fp = false;
         self.removed_fp.clear();
+        self.fp_deleted_frames.clear();
         self.selected = None;
         self.demo_summary = None;
         self.phase = Phase::Recognized;
         self.phase_started = None;
+        self.rec_paused = false;
+        self.rec_partial_applied = total;
         let (boxed, fp, unrec) = self.summary();
         self.status = format!(
             "识别完成：已框到 {boxed}/{} 帧，疑似误报 {fp} 帧，未识别 {unrec} 帧。拖动进度条逐帧检查。",
@@ -835,6 +1521,7 @@ impl App {
         }
         self.phase = Phase::Recognized;
         self.phase_started = None;
+        self.rec_params_snapshot = Some(self.current_rec_params());
         let (boxed, fp, unrec) = self.summary();
         self.status = format!(
             "识别完成：已框到 {boxed}/{} 帧，疑似误报 {fp} 帧，未识别 {unrec} 帧。拖动进度条逐帧检查。",
@@ -1000,17 +1687,27 @@ impl App {
         }
         if self.playing {
             ctx.request_repaint();
-            let now = Instant::now();
-            let step = 1.0 / self.fps.max(1.0);
-            if self.last_play_tick.map(|t| now.duration_since(t).as_secs_f64() >= step).unwrap_or(true) {
-                self.last_play_tick = Some(now);
-                if self.current_frame + 1 >= self.total_frames {
-                    self.playing = false;
-                } else {
-                    self.current_frame += 1;
+            if self.total_frames == 0 {
+                self.pause_playing();
+            } else if self.play_anchor.is_none() {
+                // 缓冲中：等当前帧精确显示后起时钟
+                if self.displayed_frame == Some(self.current_frame) {
+                    self.play_anchor = Some((Instant::now(), self.current_frame as f64));
+                }
+            } else {
+                // 按墙钟位置推进：解码/渲染跟不上时跳帧追赶，速度不打折
+                let pos = self.play_position();
+                if pos >= (self.total_frames - 1) as f64 {
+                    self.current_frame = self.total_frames - 1;
                     self.selected = None;
-                    if !self.demo {
-                        self.load_real_frame();
+                    self.preview.request(self.current_frame);
+                    self.pause_playing();
+                } else {
+                    let frame = pos.floor().max(0.0) as usize;
+                    if frame != self.current_frame {
+                        self.current_frame = frame;
+                        self.selected = None;
+                        self.preview.request(frame);
                     }
                 }
             }
@@ -1072,7 +1769,16 @@ pub fn run() -> Result<(), String> {
         options,
         Box::new(|cc| {
             install_cjk_font(&cc.egui_ctx);
-            Ok(Box::new(App::default()))
+            let mut app = App::default();
+            if let Ok(video) = std::env::var("WATERMARK_UI_VIDEO") {
+                app.load_video(std::path::PathBuf::from(video));
+                if let Ok(frame) = std::env::var("WATERMARK_UI_FRAME") {
+                    if let Ok(frame) = frame.parse::<usize>() {
+                        app.goto_frame(frame);
+                    }
+                }
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| e.to_string())
@@ -1231,6 +1937,8 @@ impl App {
         resp.clicked()
     }
 
+    /// 返回 (值是否变化, 是否正在拖动/按下)。拖动状态供预览画参数
+    /// 参考线：纯色背景上真实模糊看不见，参考线保证拖动全程可见。
     fn slider_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -1241,7 +1949,7 @@ impl App {
         value: &mut f32,
         range: std::ops::RangeInclusive<f32>,
         suffix: &str,
-    ) -> bool {
+    ) -> (bool, bool) {
         let painter = ui.painter().clone();
         text(&painter, l, 36.0, y, label, 15.0, pal.text);
         let value_text = format!("{:.0}{suffix}", *value);
@@ -1249,6 +1957,7 @@ impl App {
         text(&painter, l, 336.0 - vw, y, &value_text, 13.0, pal.muted);
         let rect = l.r(36.0, y + 20.0, 336.0, y + 42.0);
         let mut changed = false;
+        let mut active = false;
         ui.scope(|ui| {
             ui.visuals_mut().widgets.inactive.bg_fill = pal.slider_rail;
             ui.visuals_mut().widgets.hovered.bg_fill = pal.slider_rail;
@@ -1260,8 +1969,9 @@ impl App {
                 egui::Slider::new(value, range).show_value(false).trailing_fill(true),
             );
             changed = resp.changed();
+            active = resp.dragged() || resp.is_pointer_button_down_on();
         });
-        changed
+        (changed, active || changed)
     }
 
     fn text_input(&self, ui: &mut egui::Ui, l: Layout, pal: &Palette, rect: egui::Rect, value: &mut String, size: f32) {
@@ -1320,7 +2030,11 @@ impl eframe::App for App {
         // 截图自检（Xvfb 比对草稿用）
         if let Some(path) = self.screenshot_path.clone() {
             ctx.request_repaint();
-            if self.frame_counter == 12 {
+            if !self.screenshot_sent
+                && self.frame_counter >= 12
+                && (self.input_path.is_none() || self.displayed_frame.is_some() || self.frame_counter > 900)
+            {
+                self.screenshot_sent = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
             }
             let events = ctx.input(|i| i.events.clone());
@@ -1347,6 +2061,7 @@ impl eframe::App for App {
                 i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
             )
         });
+        self.handle_keyboard(ctx);
         let typing = ctx.memory(|m| m.focused().is_some());
         if !typing {
             if redo_key {
@@ -1401,6 +2116,7 @@ impl eframe::App for App {
                 self.draw_left(ui, l, &pal);
                 self.draw_center(ui, l, &pal, ctx);
                 self.draw_right(ui, l, &pal);
+                self.draw_dropdown_overlay(ui, l, &pal);
                 // 拖文件悬停提示（任意位置）
                 if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
                     painter.rect_filled(avail, 0.0, egui::Color32::from_black_alpha(120));
@@ -1460,25 +2176,29 @@ impl App {
 
     fn draw_dropdown_overlay(&mut self, ui: &mut egui::Ui, l: Layout, pal: &Palette) {
         let Some(open) = self.open_dropdown else { return };
-        // (框x, 框y, 框宽, 选项, 当前下标)
-        let specs: [(f32, f32, f32, &[&str], usize); 8] = [
-            (36.0, 318.0, 144.0, &["纯模板跟踪", "混合（模板+OCR纠偏）", "纯OCR文字识别"], self.technique_idx),
+        // (框x, 框y, 展开宽, 选项, 当前下标)，下标 = 控件 id：
+        // 0识别技术 1OCR遍数 2封装 3编码 4码率 5每帧框数 6修正范围 7修正方向 8预览倍速
+        let specs: [(f32, f32, f32, &[&str], usize); 9] = [
+            (36.0, 318.0, 230.0, &["纯模板跟踪", "混合（模板+OCR纠偏）", "纯OCR文字识别"], self.technique_idx),
             (188.0, 318.0, 72.0, &["1 遍", "2 遍", "3 遍", "4 遍", "5 遍"], self.passes_idx),
-            (268.0, 318.0, 68.0, &["1 框", "2 框", "3 框", "4 框", "5 框"], self.max_boxes_idx),
-            (176.0, 688.0, 76.0, &["前后0.3秒", "前后0.5秒", "前后1秒", "前后1.5秒", "前后2秒", "前后3秒"], self.propagate_idx),
-            (252.0, 668.0, 84.0, &["只向前", "只向后", "前后都改"], self.propagate_dir_idx),
             (36.0, 558.0, 92.0, &["MP4", "MKV", "MOV"], self.format_idx),
             (140.0, 558.0, 92.0, &["H.264", "H.265"], self.codec_idx),
             (244.0, 558.0, 92.0, &["跟随源", "固定质量"], self.bitrate_idx),
+            (268.0, 318.0, 68.0, &["1 框", "2 框", "3 框", "4 框", "5 框"], self.max_boxes_idx),
+            (1372.0, 250.0, 148.0, &["前后 0.3 秒", "前后 0.5 秒", "前后 1 秒", "前后 1.5 秒", "前后 2 秒", "前后 3 秒"], self.propagate_idx),
+            (1532.0, 250.0, 152.0, &["只向前", "只向后", "前后都改"], self.propagate_dir_idx),
+            (1196.0, 852.0, 120.0, &SPEED_LABELS, self.speed_idx),
         ];
-        let (x, y, w, options, current) = specs[open.min(7)];
+        let (x, y, w, options, current) = specs[open.min(8)];
         let painter = ui.painter().clone();
         let h = options.len() as f32 * 34.0;
-        let rect = l.r(x, y + 36.0, x + w, y + 36.0 + h);
+        // 靠近底部（如预览倍速）向上展开，不出窗口
+        let top = if y + 36.0 + h > 920.0 { y - h } else { y + 36.0 };
+        let rect = l.r(x, top, x + w, top + h);
         painter.rect_filled(rect, l.v(6.0), pal.panel);
         painter.rect_stroke(rect, l.v(6.0), egui::Stroke::new(1.5_f32, pal.blue), egui::StrokeKind::Inside);
         for (i, opt) in options.iter().enumerate() {
-            let oy = y + 36.0 + i as f32 * 34.0;
+            let oy = top + i as f32 * 34.0;
             let orect = l.r(x, oy, x + w, oy + 34.0);
             if i == current {
                 painter.rect_filled(orect, l.v(4.0), pal.green);
@@ -1510,7 +2230,8 @@ impl App {
                     4 => self.bitrate_idx = i,
                     5 => self.max_boxes_idx = i,
                     6 => self.propagate_idx = i,
-                    _ => self.propagate_dir_idx = i,
+                    7 => self.propagate_dir_idx = i,
+                    _ => self.set_speed_idx(i),
                 }
                 self.open_dropdown = None;
             }
@@ -1575,21 +2296,40 @@ impl App {
             self.open_dropdown = if self.open_dropdown == Some(5) { None } else { Some(5) };
         }
 
+        // 四个模糊滑杆：值写入后 draw_center 同帧按新值重渲染真实模糊
+        // （draw_left 在 draw_center 之前执行），拖动中另画参数参考线。
+        self.blur_slider_active = None;
         let mut v = self.padding;
-        if self.slider_row(ui, l, pal, 362.0, "模糊边距", &mut v, 0.0..=30.0, " px") {
+        let (changed, active) = self.slider_row(ui, l, pal, 362.0, "模糊边距", &mut v, 0.0..=30.0, " px");
+        if changed {
             self.padding = v;
         }
+        if active {
+            self.blur_slider_active = Some(0);
+        }
         let mut v = self.strength;
-        if self.slider_row(ui, l, pal, 406.0, "模糊强度", &mut v, 1.0..=40.0, "") {
+        let (changed, active) = self.slider_row(ui, l, pal, 406.0, "模糊强度", &mut v, 1.0..=40.0, "");
+        if changed {
             self.strength = v;
         }
+        if active {
+            self.blur_slider_active = Some(1);
+        }
         let mut v = self.feather;
-        if self.slider_row(ui, l, pal, 450.0, "羽化", &mut v, 0.0..=30.0, " px") {
+        let (changed, active) = self.slider_row(ui, l, pal, 450.0, "羽化", &mut v, 0.0..=30.0, " px");
+        if changed {
             self.feather = v;
         }
+        if active {
+            self.blur_slider_active = Some(2);
+        }
         let mut v = self.corner;
-        if self.slider_row(ui, l, pal, 494.0, "圆角", &mut v, 0.0..=40.0, " px") {
+        let (changed, active) = self.slider_row(ui, l, pal, 494.0, "圆角", &mut v, 0.0..=40.0, " px");
+        if changed {
             self.corner = v;
+        }
+        if active {
+            self.blur_slider_active = Some(3);
         }
 
         text(&painter, l, 36.0, 538.0, "封装", 14.0, pal.text);
@@ -1616,24 +2356,17 @@ impl App {
         if self.checkbox(ui, l, "direct_export", 36.0, 672.0, "识别后直接导出（跳过预览）", self.direct_export, pal.text, pal) {
             self.direct_export = !self.direct_export;
         }
-        let prop_dirs = ["只向前", "只向后", "前后都改"];
-        if self.dropdown_enabled(ui, l, pal, 7, l.r(252.0, 668.0, 336.0, 688.0), prop_dirs[self.propagate_dir_idx.min(2)], self.propagate_manual) {
-            self.open_dropdown = if self.open_dropdown == Some(7) { None } else { Some(7) };
-        }
-        if self.checkbox(ui, l, "propagate", 36.0, 692.0, "手动改一帧重新框选", self.propagate_manual, pal.text, pal) {
-            self.propagate_manual = !self.propagate_manual;
-        }
-        let prop_ranges = ["前后0.3秒", "前后0.5秒", "前后1秒", "前后1.5秒", "前后2秒", "前后3秒"];
-        if self.dropdown_enabled(ui, l, pal, 6, l.r(176.0, 688.0, 252.0, 712.0), prop_ranges[self.propagate_idx.min(5)], self.propagate_manual) {
-            self.open_dropdown = if self.open_dropdown == Some(6) { None } else { Some(6) };
-        }
-        // 手动修正传播专用开始按钮：点它才对前后选定范围重新框选
-        if self.button(ui, l, "propagate_start", l.r(256.0, 688.0, 336.0, 712.0), "开始修正", pal.green, pal.green_text, 13.0, self.propagate_manual && self.pending_manual.is_some()) {
-            self.apply_manual_propagation();
-        }
 
         let busy = matches!(self.phase, Phase::Recognizing | Phase::Exporting);
-        let start_label = if self.phase == Phase::Recognizing { "识别中…" } else { "开始识别" };
+        let start_label = if self.phase == Phase::Recognizing {
+            "识别中…"
+        } else if self.recognized()
+            && params_changed(self.rec_params_snapshot.as_ref(), &self.current_rec_params())
+        {
+            "重新识别"
+        } else {
+            "开始识别"
+        };
         if self.button(ui, l, "start", l.r(36.0, 714.0, 140.0, 758.0), start_label, pal.green, pal.green_text, 16.0, !busy) {
             self.start_recognition();
         }
@@ -1642,7 +2375,7 @@ impl App {
             self.rec_paused = !self.rec_paused;
             if self.rec_paused {
                 let _ = std::fs::write(pause_file_path(), "pause");
-                self.status = "识别已暂停，点继续识别恢复。".to_string();
+                self.status = "识别已暂停：可拖进度条/逐帧预览已识别框，点继续识别恢复。".to_string();
             } else {
                 let _ = std::fs::remove_file(pause_file_path());
                 self.status = "继续识别中…".to_string();
@@ -1683,7 +2416,6 @@ impl App {
             ui.ctx().open_url(egui::OpenUrl::new_tab(PROJECT_URL));
         }
         resp.on_hover_text(PROJECT_URL);
-        self.draw_dropdown_overlay(ui, l, pal);
     }
 }
 impl App {
@@ -1723,11 +2455,87 @@ impl App {
             clip.circle_filled(c, disp.height() * 0.36, egui::Color32::from_rgb(238, 222, 164));
         } else {
             clip.rect_filled(area, 0.0, egui::Color32::from_rgb(16, 17, 19));
-            if self.texture_dirty || self.texture.is_none() {
-                if let Some((w, h, data)) = &self.preview_rgb {
-                    let image = egui::ColorImage::from_rgb([*w as usize, *h as usize], data);
-                    self.texture = Some(ctx.load_texture("preview", image, Default::default()));
-                    self.texture_dirty = false;
+            if self.info.is_some() {
+                if self.displayed_frame != Some(self.current_frame) {
+                    // 精确帧优先；没解好先显示缓存里最近的一帧并继续等，不冻结
+                    let found = self
+                        .preview
+                        .frame(self.current_frame)
+                        .map(|f| (self.current_frame, f))
+                        .or_else(|| self.preview.nearest(self.current_frame));
+                    if let Some((idx, frame)) = found {
+                        if self.displayed_frame != Some(idx) {
+                            self.preview_rgb = Some(frame);
+                            self.displayed_frame = Some(idx);
+                        }
+                    }
+                    if self.displayed_frame != Some(self.current_frame)
+                        && !self.preview.frame_failed(self.current_frame)
+                    {
+                        ctx.request_repaint();
+                    }
+                }
+                // 真实模糊预览：与导出同一算法（blur_rects_styled），参数按
+                // 预览/源缩放比映射。帧/框/边距/强度/羽化/圆角任一变化
+                // （含滑杆拖动中的每个新值）同帧重渲染并上传；不变则复用纹理。
+                if let (Some(info), Some(frame)) = (self.info.clone(), self.preview_rgb.clone()) {
+                    let boxes_now: Vec<EditBox> = visible_boxes(
+                        self.current_boxes(),
+                        self.phase == Phase::Recognizing,
+                        self.current_frame,
+                        self.rec_partial_applied,
+                    );
+                    let key = blur_preview_key(
+                        self.displayed_frame,
+                        Arc::as_ptr(&frame) as usize,
+                        info.width,
+                        info.height,
+                        frame.width,
+                        frame.height,
+                        &boxes_now,
+                        self.padding,
+                        self.strength,
+                        self.feather,
+                        self.corner,
+                    );
+                    if self.blur_tex_key.as_ref() != Some(&key) {
+                        let boxes_norm: Vec<(f32, f32, f32, f32)> = boxes_now
+                            .iter()
+                            .map(|b| (b.rect.left(), b.rect.top(), b.rect.width(), b.rect.height()))
+                            .collect();
+                        let rendered = render_blur_preview(
+                            frame.width,
+                            frame.height,
+                            &frame.data,
+                            info.width,
+                            info.height,
+                            &boxes_norm,
+                            self.padding,
+                            self.strength,
+                            self.feather,
+                            self.corner,
+                        );
+                        let image = egui::ColorImage::from_rgb(
+                            [rendered.width as usize, rendered.height as usize],
+                            &rendered.data,
+                        );
+                        match &mut self.texture {
+                            Some(tex)
+                                if tex.size()
+                                    == [rendered.width as usize, rendered.height as usize] =>
+                            {
+                                tex.set(image, egui::TextureOptions::LINEAR);
+                            }
+                            _ => {
+                                self.texture = Some(ctx.load_texture(
+                                    "preview",
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                        }
+                        self.blur_tex_key = Some(key);
+                    }
                 }
             }
             if let Some(tex) = &self.texture {
@@ -1752,9 +2560,87 @@ impl App {
             egui::pos2((p.x - disp.left()) / disp.width(), (p.y - disp.top()) / disp.height())
         };
 
-        // ---- 框 ----
-        let boxes: Vec<EditBox> = self.current_boxes().to_vec();
+        // ---- 框（识别中/暂停只显示本轮已识别帧的框+手动框）----
+        let boxes: Vec<EditBox> = visible_boxes(
+            self.current_boxes(),
+            self.phase == Phase::Recognizing,
+            self.current_frame,
+            self.rec_partial_applied,
+        );
         let chars: Vec<char> = self.text.chars().collect();
+        // 模糊滑杆拖动中：画参数参考线。真实模糊已渲染进画面纹理，
+        // 但纯色背景上模糊本身看不见；参考线按源像素→屏幕像素的真实
+        // 比例（含缩放）标出模糊范围，羽化拖动时两条淡线随羽化值
+        // 张开/收拢，任何背景下都明显可见。松手即消失，不遮挡成片判断。
+        if let Some(active) = self.blur_slider_active {
+            let (vw, vh) = if self.demo {
+                (932.0, 644.0)
+            } else if let Some(info) = &self.info {
+                (info.width as f32, info.height as f32)
+            } else {
+                (932.0, 644.0)
+            };
+            let ssx = disp.width() / vw.max(1.0);
+            let ssy = disp.height() / vh.max(1.0);
+            let ss = (ssx + ssy) / 2.0;
+            for b in &boxes {
+                let r = to_screen(b.rect);
+                let base = if b.kind == BoxKind::FalsePositive { pal.orange } else { pal.blue };
+                let faint = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 120);
+                let expand = |src_px: f32| r.expand2(egui::vec2(src_px * ssx, src_px * ssy));
+                if self.feather > 0.5 {
+                    // 羽化外沿：此线之外完全不模糊
+                    clip.rect_stroke(
+                        expand(self.padding + self.feather / 2.0),
+                        (self.corner + self.feather / 2.0) * ss,
+                        egui::Stroke::new(1.5_f32, faint),
+                        egui::StrokeKind::Outside,
+                    );
+                    // 羽化内沿：此线之内完全模糊；两线之间 alpha 平滑过渡
+                    let inner = expand(self.padding - self.feather / 2.0);
+                    if inner.width() > 4.0 && inner.height() > 4.0 {
+                        clip.rect_stroke(
+                            inner,
+                            (self.corner - self.feather / 2.0).max(0.0) * ss,
+                            egui::Stroke::new(1.5_f32, faint),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                }
+                // 模糊范围边（边距+圆角）：羽化渐变的中心线（alpha=0.5）
+                clip.rect_stroke(
+                    expand(self.padding),
+                    self.corner * ss,
+                    egui::Stroke::new(2.0_f32, base),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if let Some(b) = boxes.first() {
+                let label = match active {
+                    0 => format!("模糊边距 {:.0} px（实线=模糊范围）", self.padding),
+                    1 => format!("模糊强度 {:.0}", self.strength),
+                    2 => format!("羽化 {:.0} px（两条淡线之间=渐变带）", self.feather),
+                    _ => format!("圆角 {:.0} px", self.corner),
+                };
+                let outer = to_screen(b.rect)
+                    .expand2(egui::vec2(
+                        (self.padding + self.feather / 2.0) * ssx,
+                        (self.padding + self.feather / 2.0) * ssy,
+                    ));
+                let w = label.chars().count() as f32 * l.v(13.0) + l.v(16.0);
+                let x = outer.left().clamp(area.left() + 4.0, (area.right() - w - 4.0).max(area.left() + 4.0));
+                let y = (outer.top() - l.v(30.0)).clamp(area.top() + 4.0, area.bottom() - l.v(30.0));
+                let pill = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, l.v(24.0)));
+                clip.rect_filled(pill, l.v(5.0), egui::Color32::from_black_alpha(170));
+                clip.text(
+                    pill.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    l.f(13.0),
+                    egui::Color32::WHITE,
+                );
+            }
+        }
         for b in &boxes {
             let r = to_screen(b.rect);
             let selected = self.selected == Some(b.id);
@@ -1800,16 +2686,9 @@ impl App {
                             }
                         }
                     }
-                    // 模糊参数实时预览：边距/羽化/圆角以半透明层示意（调滑杆时可见）
-                    if ctx.input(|i| i.pointer.any_down()) && self.zoom <= 1.01 {
-                        let pad = self.padding * l.scale();
-                        let blur_rect = r.expand(pad);
-                        clip.rect_filled(
-                            blur_rect,
-                            l.v(self.corner),
-                            egui::Color32::from_rgba_unmultiplied(120, 130, 120, 90),
-                        );
-                    }
+                    // 模糊效果本体已渲染进画面纹理（见上方真实模糊预览），
+                    // 拖滑杆时的参考线在框循环之前统一绘制；此处不再叠
+                    // 半透明示意层（旧示意层不含羽化/强度且比例不对）。
                 }
             }
             if selected {
@@ -1843,29 +2722,39 @@ impl App {
                 pal.text,
             );
         }
-        let has_wm = boxes.iter().any(|b| b.kind != BoxKind::FalsePositive);
         let badge = l.r(1108.0, 84.0, 1320.0, 118.0);
-        if self.recognized() && has_wm {
-            painter.rect_filled(badge, l.v(6.0), pal.green);
-            painter.text(badge.center(), egui::Align2::CENTER_CENTER, "本帧已识别", l.f(15.0), pal.green_text);
-        } else if self.recognized() {
-            painter.rect_filled(badge, l.v(6.0), egui::Color32::from_rgb(150, 40, 40));
-            painter.text(badge.center(), egui::Align2::CENTER_CENTER, "本帧未识别", l.f(15.0), egui::Color32::WHITE);
+        // 识别完成，或识别中/暂停时本帧已在增量结果里，都如实标状态：
+        // 可信框绿、只有低分/疑似/预测位橙、完全无框才红
+        let frame_known = self.recognized()
+            || (self.phase == Phase::Recognizing
+                && self.current_frame < self.rec_partial_applied);
+        if frame_known {
+            let (fill, label) = match classify_frame_resolved(
+                &boxes,
+                self.fp_deleted_frames.contains(&self.current_frame),
+            ) {
+                FrameClass::Normal => (pal.green, "本帧已识别"),
+                FrameClass::Resolved => (pal.green, "本帧已处理（误报已删）"),
+                FrameClass::Suspected => (pal.orange, "本帧疑似（低分/预测）"),
+                FrameClass::Unrecognized => {
+                    (egui::Color32::from_rgb(150, 40, 40), "本帧未识别")
+                }
+            };
+            painter.rect_filled(badge, l.v(6.0), fill);
+            painter.text(badge.center(), egui::Align2::CENTER_CENTER, label, l.f(15.0), egui::Color32::WHITE);
         }
         if self.zoom > 1.01 {
             text(&painter, l, 392.0, 700.0, &format!("缩放 {:.0}%（双击恢复适应窗口）", self.zoom * 100.0), 13.0, egui::Color32::WHITE);
         }
 
-        // ---- 预览交互：选框/拖框/右键删/平移/Ctrl+滚轮缩放/双击恢复 ----
+        // ---- 预览交互：选框/拖框/右键删/平移/滚轮缩放/双击恢复 ----
         let resp = ui.interact(area, egui::Id::new("preview"), egui::Sense::click_and_drag());
         let pointer = ctx.input(|i| i.pointer.hover_pos());
-        // Ctrl+滚轮以鼠标为中心缩放
-        // egui 把 Ctrl+滚轮转成 zoom_delta（smooth_scroll_delta 为0，旧版因此失效）
-        let (ctrl, scroll, zoom_delta) = ctx.input(|i| {
-            (i.modifiers.ctrl || i.modifiers.command, i.raw_scroll_delta.y, i.zoom_delta())
-        });
+        // 视频区滚轮直接以鼠标为中心缩放，不用按 Ctrl（Ctrl+滚轮/双指捏合兼容）
+        // egui 把 Ctrl+滚轮转成 zoom_delta（raw_scroll_delta 为 0），两种都认
+        let (scroll, zoom_delta) = ctx.input(|i| (i.raw_scroll_delta.y, i.zoom_delta()));
         let scroll = if zoom_delta != 1.0 { (zoom_delta.ln()) * 500.0 } else { scroll };
-        if (ctrl || zoom_delta != 1.0) && scroll != 0.0 {
+        if scroll != 0.0 && self.open_dropdown.is_none() {
             if let Some(pos) = pointer {
                 if area.contains(pos) {
                     let before = to_norm(pos);
@@ -1932,7 +2821,12 @@ impl App {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
             if ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary)) {
                 if let (Some(prev), Some(pos)) = (self.pan_drag, pointer) {
-                    self.pan += (pos - prev) / l.scale();
+                    let delta = (pos - prev) / l.scale();
+                    self.pan += delta;
+                    self.space_drag_dist += delta.length();
+                    if self.space_drag_dist > SPACE_DRAG_THRESHOLD {
+                        self.space_dragged = true;
+                    }
                 }
                 self.pan_drag = pointer;
             } else {
@@ -2072,14 +2966,22 @@ impl App {
         };
         let played = egui::Rect::from_min_max(track.min, egui::pos2(track.left() + track.width() * frac, track.bottom()));
         painter.rect_filled(played, l.v(5.0), pal.blue);
-        for (start, _end, is_unrec) in self.anomaly_rows() {
-            let x = track.left() + track.width() * (start as f32 / self.total_frames.max(1) as f32);
+        // 进度条标记与列表同映射：未识别红、疑似橙；整段逐帧打点
+        // （长段抽样封顶，避免万帧视频每帧重绘上万个矩形）
+        for (start, end, is_unrec) in self.anomaly_rows() {
             let color = if is_unrec { pal.red } else { pal.orange };
-            painter.rect_filled(
-                egui::Rect::from_min_max(egui::pos2(x - l.v(2.0), track.top() - l.v(5.0)), egui::pos2(x + l.v(2.0), track.bottom() + l.v(5.0))),
-                1.0,
-                color,
-            );
+            let step = ((end - start + 1) / 2000).max(1);
+            let mut f = start;
+            while f <= end {
+                let x = track.left()
+                    + track.width() * (f as f32 / self.total_frames.max(1) as f32);
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(x - l.v(2.0), track.top() - l.v(5.0)), egui::pos2(x + l.v(2.0), track.bottom() + l.v(5.0))),
+                    1.0,
+                    color,
+                );
+                f += step;
+            }
         }
         let knob = egui::pos2(track.left() + track.width() * frac, track.center().y);
         painter.circle_filled(knob, l.v(9.0), egui::Color32::WHITE);
@@ -2104,9 +3006,9 @@ impl App {
 
         // 左下图例+快捷键（独立区域，不被按钮遮挡）
         text(&painter, l, 392.0, 840.0, "红点=未识别  橙点=疑似误报", 12.0, pal.muted);
-        text(&painter, l, 392.0, 860.0, "左键选中+Delete / 右键删除", 11.0, pal.muted);
-        text(&painter, l, 392.0, 878.0, "Ctrl+Z撤销 · Ctrl+Shift+Z还原", 11.0, pal.muted);
-        text(&painter, l, 392.0, 896.0, "Ctrl+滚轮缩放 · 双击恢复", 11.0, pal.muted);
+        text(&painter, l, 392.0, 860.0, "空格播放/暂停 · ,/. 上下帧", 11.0, pal.muted);
+        text(&painter, l, 392.0, 878.0, "左/A上一秒 · 右/D下一秒(长按2倍速)", 11.0, pal.muted);
+        text(&painter, l, 392.0, 896.0, "滚轮缩放 · 双击恢复", 11.0, pal.muted);
 
         // 播放控制
         let sec_frames = self.fps.round().max(1.0) as usize;
@@ -2119,8 +3021,7 @@ impl App {
         }
         let play_label = if self.playing { "暂停" } else { "播放/暂停" };
         if self.button(ui, l, "play", l.r(824.0, 852.0, 944.0, 890.0), play_label, pal.green, pal.green_text, 15.0, true) {
-            self.playing = !self.playing;
-            self.last_play_tick = None;
+            self.toggle_play();
         }
         if self.button(ui, l, "next_frame", l.r(956.0, 852.0, 1056.0, 890.0), "下一帧", pal.btn, pal.btn_text, 15.0, true) {
             self.goto_frame(cur + 1);
@@ -2128,17 +3029,25 @@ impl App {
         if self.button(ui, l, "next_sec", l.r(1068.0, 852.0, 1168.0, 890.0), "下一秒", pal.btn, pal.btn_text, 15.0, true) {
             self.goto_frame(cur + sec_frames);
         }
+        // 底部右侧空位：预览倍速下拉（默认 1.0 倍）
+        text(&painter, l, 1196.0, 828.0, "预览倍速", 13.0, pal.muted);
+        if self.dropdown(ui, l, pal, 8, l.r(1196.0, 852.0, 1316.0, 890.0), SPEED_LABELS[self.speed_idx.min(8)]) {
+            self.open_dropdown = if self.open_dropdown == Some(8) { None } else { Some(8) };
+        }
     }
 
     fn draw_right(&mut self, ui: &mut egui::Ui, l: Layout, pal: &Palette) {
+        // v26 修正：手动修正/范围/方向/开始修正移右上，正常大小间距；
+        // 「识别后直接导出」勾选在左栏原位。异常列表原内容整体下移，
+        // 未识别时列表区只显示空状态文字。
         let painter = ui.painter().clone();
         panel(&painter, l, l.r(1352.0, 68.0, 1704.0, 924.0), pal);
         text(&painter, l, 1372.0, 84.0, "异常帧列表", 17.0, pal.text);
-        if !self.recognized() {
+        if self.recognized() {
+            text(&painter, l, 1372.0, 112.0, "点一下跳转到那一帧", 13.0, pal.muted);
+        } else {
             text(&painter, l, 1372.0, 112.0, "识别完成后这里列出异常帧", 13.0, pal.muted);
-            return;
         }
-        text(&painter, l, 1372.0, 112.0, "点一下跳转到那一帧", 13.0, pal.muted);
         painter.rect_filled(l.r(1372.0, 139.0, 1384.0, 151.0), 1.0, pal.red);
         text(&painter, l, 1390.0, 136.0, "未识别（严重）", 14.0, pal.red);
         painter.rect_filled(l.r(1530.0, 139.0, 1542.0, 151.0), 1.0, pal.orange);
@@ -2167,22 +3076,47 @@ impl App {
                 self.delete_box(id);
             }
         }
+        painter.line_segment([l.p(1372.0, 204.0), l.p(1684.0, 204.0)], egui::Stroke::new(1.0_f32, pal.panel_border));
 
-        let (_, _, unrec) = self.summary();
-        text(
-            &painter,
-            l,
-            1372.0,
-            210.0,
-            &format!("未识别 {unrec} 帧，必须处理完才能导出"),
-            14.0,
-            pal.red,
-        );
-        painter.line_segment([l.p(1372.0, 238.0), l.p(1684.0, 238.0)], egui::Stroke::new(1.0_f32, pal.panel_border));
+        // ---- 移过来的修正控件（正常大小、正常间距；直接导出勾选在左栏原位）----
+        if self.checkbox(ui, l, "propagate", 1372.0, 218.0, "手动改一帧重新框", self.propagate_manual, pal.text, pal) {
+            self.propagate_manual = !self.propagate_manual;
+        }
+        let prop_ranges = ["前后 0.3 秒", "前后 0.5 秒", "前后 1 秒", "前后 1.5 秒", "前后 2 秒", "前后 3 秒"];
+        if self.dropdown_enabled(ui, l, pal, 6, l.r(1372.0, 250.0, 1520.0, 286.0), prop_ranges[self.propagate_idx.min(5)], self.propagate_manual) {
+            self.open_dropdown = if self.open_dropdown == Some(6) { None } else { Some(6) };
+        }
+        let prop_dirs = ["只向前", "只向后", "前后都改"];
+        if self.dropdown_enabled(ui, l, pal, 7, l.r(1532.0, 250.0, 1684.0, 286.0), prop_dirs[self.propagate_dir_idx.min(2)], self.propagate_manual) {
+            self.open_dropdown = if self.open_dropdown == Some(7) { None } else { Some(7) };
+        }
+        // 手动修正传播专用开始按钮：点它才对前后选定范围重新框选
+        if self.button(ui, l, "propagate_start", l.r(1372.0, 298.0, 1684.0, 338.0), "开始修正", pal.green, pal.green_text, 15.0, self.propagate_manual && self.pending_manual.is_some()) {
+            self.apply_manual_propagation();
+        }
 
+        // ---- 原异常内容下移 ----
+        if self.recognized() {
+            let (_, _, unrec) = self.summary();
+            text(
+                &painter,
+                l,
+                1372.0,
+                352.0,
+                &format!("未识别 {unrec} 帧，必须处理完才能导出"),
+                14.0,
+                pal.red,
+            );
+        }
+        painter.line_segment([l.p(1372.0, 382.0), l.p(1684.0, 382.0)], egui::Stroke::new(1.0_f32, pal.panel_border));
+
+        if !self.recognized() {
+            text(&painter, l, 1372.0, 398.0, "（识别后列出）", 13.0, pal.muted);
+            return;
+        }
         // 异常行：整片可滚轮滚动
         let rows = self.anomaly_rows();
-        let list_rect = l.r(1372.0, 252.0, 1684.0, 908.0);
+        let list_rect = l.r(1372.0, 396.0, 1684.0, 908.0);
         let mut jump: Option<usize> = None;
         ui.allocate_ui_at_rect(list_rect, |ui| {
             egui::ScrollArea::vertical()
@@ -2229,5 +3163,367 @@ impl App {
         if let Some(frame) = jump {
             self.goto_frame(frame);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_options_default_and_factors() {
+        assert_eq!(SPEED_LABELS[SPEED_DEFAULT_IDX], "1.0 倍");
+        assert_eq!(speed_factor(SPEED_DEFAULT_IDX, 30.0), 1.0);
+        assert_eq!(speed_factor(1, 30.0), 0.25);
+        assert_eq!(speed_factor(8, 30.0), 3.0);
+        // 逐帧预览为最低档：每秒 1 帧，比 0.25 倍还慢
+        assert!(speed_factor(0, 30.0) < speed_factor(1, 30.0));
+        assert!((speed_factor(0, 30.0) * 30.0 - 1.0).abs() < 1e-9);
+        // 下标越界退回 1.0，不崩
+        assert_eq!(speed_factor(99, 30.0), 1.0);
+    }
+
+    #[test]
+    fn space_click_toggles_but_space_drag_does_not() {
+        assert!(space_release_toggles(false));
+        assert!(!space_release_toggles(true));
+    }
+
+    #[test]
+    fn rec_params_change_detection() {
+        let base = RecParams {
+            technique_idx: 1,
+            ocr_passes: 3,
+            max_boxes_idx: 0,
+            padding: 8.0,
+            strength: 18.0,
+            feather: 6.0,
+            corner: 10.0,
+            text: "水印".to_string(),
+        };
+        // 没识别过 / 参数没变
+        assert!(params_changed(None, &base));
+        assert!(!params_changed(Some(&base), &base.clone()));
+        // 任一参数变更都算变了
+        for changed in [
+            RecParams { technique_idx: 2, ..base.clone() },
+            RecParams { ocr_passes: 5, ..base.clone() },
+            RecParams { max_boxes_idx: 2, ..base.clone() },
+            RecParams { padding: 9.0, ..base.clone() },
+            RecParams { strength: 20.0, ..base.clone() },
+            RecParams { feather: 7.0, ..base.clone() },
+            RecParams { corner: 12.0, ..base.clone() },
+            RecParams { text: "别的水印".to_string(), ..base.clone() },
+        ] {
+            assert!(params_changed(Some(&base), &changed), "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn anomaly_colors_suspected_orange_unrecognized_red() {
+        let bx = |kind: BoxKind| EditBox {
+            id: 1,
+            rect: egui::Rect::from_min_size(egui::pos2(0.1, 0.1), egui::vec2(0.2, 0.1)),
+            kind,
+        };
+        // 分类：可信绿 / 只有疑似·预测位橙 / 完全无框红 / 可信+疑似橙
+        assert_eq!(classify_frame(&[bx(BoxKind::Watermark)]), FrameClass::Normal);
+        assert_eq!(classify_frame(&[bx(BoxKind::Manual)]), FrameClass::Normal);
+        assert_eq!(classify_frame(&[bx(BoxKind::FalsePositive)]), FrameClass::Suspected);
+        assert_eq!(
+            classify_frame(&[bx(BoxKind::Watermark), bx(BoxKind::FalsePositive)]),
+            FrameClass::Suspected
+        );
+        assert_eq!(classify_frame(&[]), FrameClass::Unrecognized);
+        // 帧序：正常,疑似,疑似,无框,无框,正常+疑似,无框
+        let frames = vec![
+            vec![bx(BoxKind::Watermark)],
+            vec![bx(BoxKind::FalsePositive)],
+            vec![bx(BoxKind::FalsePositive)],
+            vec![],
+            vec![],
+            vec![bx(BoxKind::Watermark), bx(BoxKind::FalsePositive)],
+            vec![],
+        ];
+        // 红段在上、橙段在下；疑似段 is_unrec=false（橙），无框段=true（红）
+        assert_eq!(
+            anomaly_rows_from(&frames, &Default::default()),
+            vec![(3, 4, true), (6, 6, true), (1, 2, false), (5, 5, false)]
+        );
+        // 计数：疑似不再计入未识别（旧全红 bug 的根源）
+        assert_eq!(summary_from(&frames, &Default::default()), (2, 3, 3));
+        // 全疑似（低分/预测位）时未识别为 0，异常条全橙不全红
+        let all_suspected = vec![vec![bx(BoxKind::FalsePositive)]; 5];
+        assert_eq!(summary_from(&all_suspected, &Default::default()), (0, 5, 0));
+        assert_eq!(anomaly_rows_from(&all_suspected, &Default::default()), vec![(0, 4, false)]);
+    }
+
+    #[test]
+    fn delete_all_fp_only_touches_orange_not_red() {
+        let bx = |id: u64, kind: BoxKind| EditBox {
+            id,
+            rect: egui::Rect::from_min_size(egui::pos2(0.1, 0.1), egui::vec2(0.2, 0.1)),
+            kind,
+        };
+        // 帧序：正常, 只有疑似, 无框(红), 可信+疑似, 无框(红)
+        let mut frames = vec![
+            vec![bx(1, BoxKind::Watermark)],
+            vec![bx(2, BoxKind::FalsePositive)],
+            vec![],
+            vec![bx(3, BoxKind::Watermark), bx(4, BoxKind::FalsePositive)],
+            vec![],
+        ];
+        let mut resolved = std::collections::HashSet::new();
+        assert_eq!(
+            anomaly_rows_from(&frames, &resolved),
+            vec![(2, 2, true), (4, 4, true), (1, 1, false), (3, 3, false)]
+        );
+        // 删除所有误报：只删橙框；红帧原样保留，橙条消失且不转红
+        let removed = remove_false_positives(&mut frames, &mut resolved);
+        assert_eq!(removed.len(), 2);
+        assert_eq!(frames[0].len(), 1);
+        assert!(frames[1].is_empty() && frames[2].is_empty() && frames[4].is_empty());
+        assert_eq!(frames[3].len(), 1);
+        assert_eq!(frames[3][0].kind, BoxKind::Watermark);
+        assert_eq!(
+            anomaly_rows_from(&frames, &resolved),
+            vec![(2, 2, true), (4, 4, true)],
+            "只剩红色未识别条，删误报不得新增红条"
+        );
+        assert_eq!(summary_from(&frames, &resolved), (3, 0, 2));
+        // 取消勾选恢复：橙框与橙条回来，红条不变
+        restore_false_positives(&mut frames, &mut resolved, removed);
+        assert_eq!(
+            anomaly_rows_from(&frames, &resolved),
+            vec![(2, 2, true), (4, 4, true), (1, 1, false), (3, 3, false)]
+        );
+        // 单删疑似框：橙条消失不转红；单删可信框后无框：转红必须处理
+        delete_box_from(&mut frames, &mut resolved, 2);
+        assert_eq!(
+            anomaly_rows_from(&frames, &resolved),
+            vec![(2, 2, true), (4, 4, true), (3, 3, false)]
+        );
+        delete_box_from(&mut frames, &mut resolved, 1);
+        assert_eq!(
+            anomaly_rows_from(&frames, &resolved),
+            vec![(0, 0, true), (2, 2, true), (4, 4, true), (3, 3, false)]
+        );
+    }
+
+    #[test]
+    fn pure_template_needs_no_text_others_do() {
+        // 纯模板：空/空白/有字都可开始（靠框选像素模板跟踪）
+        assert_eq!(recognition_text_gate(0, ""), None);
+        assert_eq!(recognition_text_gate(0, "   "), None);
+        assert_eq!(recognition_text_gate(0, "小羊果鲜"), None);
+        // 混合/纯OCR：空文字拦截并提示首帧识别填充，有字放行
+        for idx in [1, 2] {
+            let hint = recognition_text_gate(idx, "").expect("空文字应拦截");
+            assert!(hint.contains("首帧识别"), "{hint}");
+            assert!(recognition_text_gate(idx, "  ").is_some());
+            assert_eq!(recognition_text_gate(idx, "小羊果鲜"), None);
+        }
+    }
+
+    #[test]
+    fn right_key_short_vs_long_press() {
+        assert!(!long_press_triggered(0.0));
+        assert!(!long_press_triggered(0.29));
+        assert!(long_press_triggered(0.3));
+        assert!(long_press_triggered(1.0));
+    }
+
+    // ---- 羽化实时预览 ----
+    /// 竖条纹测试图 240x120（4px 黑白条），水印框 x60..180 y40..80
+    fn stripes() -> Vec<u8> {
+        let mut data = vec![0u8; 240 * 120 * 3];
+        for y in 0..120usize {
+            for x in 0..240usize {
+                let v = if (x / 4) % 2 == 0 { 0 } else { 255 };
+                let i = (y * 240 + x) * 3;
+                data[i] = v;
+                data[i + 1] = v;
+                data[i + 2] = v;
+            }
+        }
+        data
+    }
+    const BOX_NORM: (f32, f32, f32, f32) = (60.0 / 240.0, 40.0 / 120.0, 120.0 / 240.0, 40.0 / 120.0);
+
+    #[test]
+    fn scaled_blur_params_mapping() {
+        // 1440x1080 源 -> 960x720 预览，缩放比 2/3：四参数同比例
+        let p = scaled_blur_params(1440, 1080, 960, 720, 8.0, 18.0, 30.0, 10.0);
+        assert!((p.scale - 2.0 / 3.0).abs() < 1e-6, "{p:?}");
+        assert!((p.padding - 8.0 * 2.0 / 3.0).abs() < 1e-5, "{p:?}");
+        assert_eq!(p.radius, 12);
+        assert!((p.feather - 20.0).abs() < 1e-5, "{p:?}");
+        assert!((p.corner - 10.0 * 2.0 / 3.0).abs() < 1e-5, "{p:?}");
+        // 4K -> 960x540，缩放比 1/4：羽化 30 源像素 = 7.5 预览像素
+        let p = scaled_blur_params(3840, 2160, 960, 540, 8.0, 18.0, 30.0, 10.0);
+        assert!((p.scale - 0.25).abs() < 1e-6 && (p.feather - 7.5).abs() < 1e-6, "{p:?}");
+        assert_eq!(p.radius, 5); // 18*0.25=4.5 四舍五入
+        // 预览与源同尺寸：恒等映射
+        let p = scaled_blur_params(960, 720, 960, 720, 8.0, 18.0, 6.0, 10.0);
+        assert_eq!(p, ScaledBlurParams { scale: 1.0, padding: 8.0, radius: 18, feather: 6.0, corner: 10.0 });
+    }
+
+    #[test]
+    fn feather_preview_visibly_widens_transition() {
+        let orig = stripes();
+        let render = |feather: f32| {
+            render_blur_preview(240, 120, &orig, 240, 120, &[BOX_NORM], 0.0, 12.0, feather, 0.0)
+        };
+        // 框左侧外 30px 带内（y50..70）被改动的像素数：羽化越大越多
+        let outside_changed = |f: &RgbFrame| {
+            let mut n = 0;
+            for y in 50..70usize {
+                for x in 30..60usize {
+                    if f.data[(y * 240 + x) * 3] != orig[(y * 240 + x) * 3] {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let (c0, c6, c30) = (
+            outside_changed(&render(0.0)),
+            outside_changed(&render(6.0)),
+            outside_changed(&render(30.0)),
+        );
+        assert_eq!(c0, 0, "羽化0框外不应改动");
+        assert!(c6 > 0 && c30 > c6 * 2, "羽化渐变带应明显变宽: 0->{c0} 6->{c6} 30->{c30}");
+        // 框外 10px 处：羽化6 不动，羽化30 已部分混合
+        let px = |f: &RgbFrame, x: usize| f.data[(60 * 240 + x) * 3];
+        assert_eq!(px(&render(6.0), 50), orig[(60 * 240 + 50) * 3]);
+        assert_ne!(px(&render(30.0), 50), orig[(60 * 240 + 50) * 3]);
+        // 框内边缘：羽化越大越接近原图（全模糊核心收缩），与导出算法一致
+        let (hard, soft) = (px(&render(0.0), 62), px(&render(30.0), 62));
+        assert!(soft > hard + 20, "框内边缘羽化应明显变淡: 硬边={hard} 羽化30={soft}");
+        // 框中心始终全模糊（条纹抹平到中间灰）
+        let center = px(&render(30.0), 120);
+        assert!(center > 90 && center < 165, "center={center}");
+    }
+
+    #[test]
+    fn blur_preview_matches_export_algorithm_at_source_size() {
+        // 导出路径：pipeline::export_with_boxes 对每帧调
+        // blur_rects_styled(源像素框, padding, strength半径, feather, corner)。
+        // 预览帧=源尺寸时 render_blur_preview 必须逐字节一致。
+        let orig = stripes();
+        let preview = render_blur_preview(240, 120, &orig, 240, 120, &[BOX_NORM], 8.0, 18.0, 30.0, 10.0);
+        let mut export = RgbFrame { width: 240, height: 120, data: orig.clone() };
+        blur_rects_styled(&mut export, &[ImgRect::new(60.0, 40.0, 120.0, 40.0)], 8.0, 18, 30.0, 10.0);
+        assert_eq!(preview.data, export.data);
+    }
+
+    #[test]
+    fn padding_strength_corner_also_live_in_preview() {
+        let orig = stripes();
+        let render = |padding: f32, strength: f32, corner: f32| {
+            render_blur_preview(240, 120, &orig, 240, 120, &[BOX_NORM], padding, strength, 0.0, corner)
+        };
+        let px = |f: &RgbFrame, x: usize, y: usize| f.data[(y * 240 + x) * 3];
+        // 边距：框外 5px，边距0 不动、边距10 被模糊
+        assert_eq!(px(&render(0.0, 12.0, 0.0), 55, 60), orig[(60 * 240 + 55) * 3]);
+        assert_ne!(px(&render(10.0, 12.0, 0.0), 55, 60), orig[(60 * 240 + 55) * 3]);
+        // 圆角：大圆角时框角像素不动，圆角0 时被模糊
+        assert_eq!(px(&render(0.0, 12.0, 20.0), 61, 41), orig[(41 * 240 + 61) * 3]);
+        assert_ne!(px(&render(0.0, 12.0, 0.0), 61, 41), orig[(41 * 240 + 61) * 3]);
+        // 强度：强度越大框内条纹残差越小（与中间灰的平均偏差）
+        let residual = |f: &RgbFrame| -> f32 {
+            let mut s = 0f32;
+            for x in 90..150usize {
+                s += (px(f, x, 60) as f32 - 127.5).abs();
+            }
+            s / 60.0
+        };
+        assert!(residual(&render(0.0, 30.0, 0.0)) < residual(&render(0.0, 2.0, 0.0)));
+    }
+
+    #[test]
+    fn blur_preview_key_tracks_feather_drag() {
+        let boxes = vec![EditBox {
+            id: 1,
+            rect: egui::Rect::from_min_size(egui::pos2(0.25, 0.3), egui::vec2(0.5, 0.1)),
+            kind: BoxKind::Watermark,
+        }];
+        let key = |feather: f32| {
+            blur_preview_key(Some(3), 0x1234, 1440, 1080, 960, 720, &boxes, 8.0, 18.0, feather, 10.0)
+        };
+        // 羽化每个新值都换键 -> 同帧重渲染；同值复用纹理不重算
+        assert_eq!(key(6.0), key(6.0));
+        assert_ne!(key(6.0), key(6.5));
+        assert_ne!(key(6.0), key(30.0));
+        // 无框时拖滑杆不换键（画面不变，不白上传）
+        let empty = |feather: f32| {
+            blur_preview_key(Some(3), 0x1234, 1440, 1080, 960, 720, &[], 8.0, 18.0, feather, 10.0)
+        };
+        assert_eq!(empty(0.0), empty(30.0));
+    }
+
+    // ---- 暂停预览已识别框 ----
+    fn partial_result(n: usize) -> RecognitionResult {
+        use crate::io::recognize::Candidate;
+        RecognitionResult {
+            frames: (0..n)
+                .map(|i| {
+                    vec![Candidate {
+                        rect: ImgRect::new(100.0 + i as f32, 50.0, 160.0, 40.0),
+                        score: 0.9,
+                        suspected: i % 7 == 3,
+                        source: "test".to_string(),
+                    }]
+                })
+                .collect(),
+            total: n,
+            normal: n,
+            suspected: 0,
+            unrecognized: 0,
+        }
+    }
+
+    #[test]
+    fn paused_preview_keeps_recognized_boxes() {
+        // 30 帧视频，上一轮旧框留在第 25 帧
+        let mut frames: Vec<Vec<EditBox>> = vec![Vec::new(); 30];
+        frames[25] = vec![EditBox {
+            id: 999,
+            rect: egui::Rect::from_min_size(egui::pos2(0.1, 0.1), egui::vec2(0.2, 0.1)),
+            kind: BoxKind::Watermark,
+        }];
+        let mut next_id = 1u64;
+        // 识别到 10 帧后暂停：已识别帧框进预览，暂停不清空
+        let applied = merge_partial_frames(
+            &mut frames, 0, &partial_result(10), 1440.0, 1080.0,
+            Some((160.0 / 1440.0, 40.0 / 1080.0)), &mut next_id,
+        );
+        assert_eq!(applied, 10);
+        assert_eq!(frames[5].len(), 1);
+        assert!((frames[5][0].rect.left() - 105.0 / 1440.0).abs() < 1e-6);
+        assert_eq!(frames[3][0].kind, BoxKind::FalsePositive); // 疑似误报如实呈现
+        // 暂停期间逐帧/拖进度条：已识别帧可见，未识别帧不拿旧框冒充
+        assert_eq!(visible_boxes(&frames[5], true, 5, applied).len(), 1);
+        assert_eq!(visible_boxes(&frames[25], true, 25, applied).len(), 0);
+        assert_eq!(visible_boxes(&frames[25], false, 25, applied).len(), 1);
+        // 手动框在未识别帧仍可见（锚框不消失）
+        frames[25][0].kind = BoxKind::Manual;
+        assert_eq!(visible_boxes(&frames[25], true, 25, applied).len(), 1);
+        frames[25][0].kind = BoxKind::Watermark;
+        // 继续识别到 20 帧：只追加，已预览帧的框 id 不变（选中不丢）
+        let id5 = frames[5][0].id;
+        let applied = merge_partial_frames(
+            &mut frames, applied, &partial_result(20), 1440.0, 1080.0,
+            Some((160.0 / 1440.0, 40.0 / 1080.0)), &mut next_id,
+        );
+        assert_eq!(applied, 20);
+        assert_eq!(frames[5][0].id, id5);
+        assert_eq!(frames[15].len(), 1);
+        // 重复合并同一增量不回退、不重复
+        let applied2 = merge_partial_frames(
+            &mut frames, applied, &partial_result(20), 1440.0, 1080.0, None, &mut next_id,
+        );
+        assert_eq!(applied2, 20);
+        assert_eq!(frames[15].len(), 1);
     }
 }
